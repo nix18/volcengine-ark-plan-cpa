@@ -1,0 +1,785 @@
+package plugin
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+
+	"volcengine-ark-plan-cpa/internal/config"
+	"volcengine-ark-plan-cpa/internal/errclass"
+	"volcengine-ark-plan-cpa/internal/volc"
+)
+
+const (
+	DefaultCredentialName = "volcengine-ark-plan"
+
+	authModeOAuth  = "oauth"
+	authModeAPIKey = "api_key"
+
+	agentPlanConsoleURL  = "https://ark.volcengine.com/region:cn-beijing/subscription/agent-plan"
+	maxTransientPollErrs = 5
+)
+
+type storedAuthRecord struct {
+	Type         string `json:"type"`
+	Provider     string `json:"provider,omitempty"`
+	ID           string `json:"id"`
+	Label        string `json:"label,omitempty"`
+	AuthMode     string `json:"auth_mode,omitempty"`
+	APIKey       string `json:"api_key"`
+	AccessKey    string `json:"access_key,omitempty"`
+	SecretKey    string `json:"secret_key,omitempty"`
+	ClientID     string `json:"client_id,omitempty"`
+	RefreshToken string `json:"refresh_token,omitempty"`
+	STSAK        string `json:"sts_ak,omitempty"`
+	STSSK        string `json:"sts_sk,omitempty"`
+	STSToken     string `json:"sts_token,omitempty"`
+	STSExpiresAt string `json:"sts_expires_at,omitempty"`
+	AccountID    string `json:"account_id,omitempty"`
+	TRN          string `json:"trn,omitempty"`
+	Edition      string `json:"edition,omitempty"`
+	Tier         string `json:"tier,omitempty"`
+	SeatID       string `json:"seat_id,omitempty"`
+	Region       string `json:"region,omitempty"`
+	Disabled     *bool  `json:"disabled,omitempty"`
+}
+
+type oauthLoginSession struct {
+	mu              sync.Mutex
+	deviceCode      string
+	clientID        string
+	scope           string
+	interval        time.Duration
+	expiresAt       time.Time
+	nextPollAt      time.Time
+	transientErrors int
+}
+
+// ParseAuth parses both OAuth-created credentials (auth_mode: "oauth") and
+// config-managed manual API-key credentials (auth_mode: "api_key").
+func (m *Manager) ParseAuth(_ context.Context, req pluginapi.AuthParseRequest) (pluginapi.AuthParseResponse, error) {
+	var raw storedAuthRecord
+	if err := json.Unmarshal(req.RawJSON, &raw); err != nil {
+		if req.Provider == ProviderID {
+			return pluginapi.AuthParseResponse{}, fmt.Errorf("volcengine-ark-plan auth record has invalid JSON")
+		}
+		return pluginapi.AuthParseResponse{}, nil
+	}
+	if (req.Provider != "" && req.Provider != ProviderID) || (raw.Type != ProviderID && raw.Provider != ProviderID) {
+		return pluginapi.AuthParseResponse{Handled: false}, nil
+	}
+	apiKey := strings.TrimSpace(raw.APIKey)
+	if apiKey == "" {
+		return pluginapi.AuthParseResponse{}, fmt.Errorf("volcengine-ark-plan auth record has no api key")
+	}
+	if raw.ID == "" {
+		raw.ID = req.FileName
+	}
+
+	m.mu.RLock()
+	cfg := m.cfg
+	m.mu.RUnlock()
+
+	mode := strings.ToLower(strings.TrimSpace(raw.AuthMode))
+	if mode == "" {
+		if strings.TrimSpace(raw.RefreshToken) != "" || strings.HasPrefix(raw.ID, oauthAuthPrefix) {
+			mode = authModeOAuth
+		} else {
+			mode = authModeAPIKey
+		}
+	}
+
+	region := strings.TrimSpace(raw.Region)
+	if region == "" {
+		region = cfg.Region
+	}
+	if region == "" {
+		region = config.DefaultRegion
+	}
+
+	attrs := map[string]string{
+		"api_key":   apiKey,
+		"auth_mode": mode,
+		"region":    region,
+	}
+	var nextRefresh time.Time
+	var label string
+
+	if mode == authModeOAuth {
+		setIfNonEmpty(attrs, "client_id", raw.ClientID)
+		setIfNonEmpty(attrs, "refresh_token", raw.RefreshToken)
+		setIfNonEmpty(attrs, "sts_ak", raw.STSAK)
+		setIfNonEmpty(attrs, "sts_sk", raw.STSSK)
+		setIfNonEmpty(attrs, "sts_token", raw.STSToken)
+		setIfNonEmpty(attrs, "sts_expires_at", raw.STSExpiresAt)
+		setIfNonEmpty(attrs, "account_id", raw.AccountID)
+		setIfNonEmpty(attrs, "trn", raw.TRN)
+		setIfNonEmpty(attrs, "edition", raw.Edition)
+		setIfNonEmpty(attrs, "tier", raw.Tier)
+		setIfNonEmpty(attrs, "seat_id", raw.SeatID)
+		if exp, err := time.Parse(time.RFC3339, strings.TrimSpace(raw.STSExpiresAt)); err == nil {
+			nextRefresh = volc.NextRefreshTime(m.now(), exp)
+		}
+		label = strings.TrimSpace(raw.Label)
+		if label == "" {
+			label = oauthAccountLabel(raw.AccountID, raw.Edition, raw.Tier)
+		}
+		m.markOAuthActive(attrs)
+	} else {
+		ak, sk := strings.TrimSpace(raw.AccessKey), strings.TrimSpace(raw.SecretKey)
+		if ak == "" || sk == "" {
+			for _, entry := range cfg.APIKeys {
+				if entry.Value == apiKey && entry.AccessKey != "" && entry.SecretKey != "" {
+					ak, sk = entry.AccessKey, entry.SecretKey
+					break
+				}
+			}
+		}
+		setIfNonEmpty(attrs, "access_key", ak)
+		setIfNonEmpty(attrs, "secret_key", sk)
+		setIfNonEmpty(attrs, "edition", raw.Edition)
+		setIfNonEmpty(attrs, "tier", raw.Tier)
+		setIfNonEmpty(attrs, "seat_id", raw.SeatID)
+		label = accountLabel(cfg, apiKey, raw.Label, 0)
+	}
+
+	disabled := raw.Disabled != nil && *raw.Disabled
+	return pluginapi.AuthParseResponse{
+		Handled: true,
+		Auth: pluginapi.AuthData{
+			Provider:         ProviderID,
+			ID:               raw.ID,
+			FileName:         req.FileName,
+			Label:            label,
+			Disabled:         disabled,
+			StorageJSON:      req.RawJSON,
+			Attributes:       attrs,
+			NextRefreshAfter: nextRefresh,
+		},
+	}, nil
+}
+
+// StartLogin initiates a Volcengine SSO OAuth2 Device Authorization Grant flow.
+func (m *Manager) StartLogin(ctx context.Context, _ pluginapi.AuthLoginStartRequest) (pluginapi.AuthLoginStartResponse, error) {
+	m.mu.RLock()
+	cfg := m.cfg
+	m.mu.RUnlock()
+
+	timeout := cfg.RequestTimeout
+	if timeout <= 0 || timeout > 30*time.Second {
+		timeout = 30 * time.Second
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	client := m.volcClient(cfg, "")
+	start, err := client.StartDeviceAuth(reqCtx)
+	if err != nil {
+		return pluginapi.AuthLoginStartResponse{}, err
+	}
+
+	now := m.now()
+	expiresAt := now.Add(time.Duration(start.ExpiresIn) * time.Second)
+	interval := time.Duration(start.Interval) * time.Second
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	state := newLoginState(start.DeviceCode)
+
+	m.loginMu.Lock()
+	if m.loginSessions == nil {
+		m.loginSessions = make(map[string]*oauthLoginSession)
+	}
+	m.pruneExpiredLoginSessionsLocked(now)
+	m.loginSessions[state] = &oauthLoginSession{
+		deviceCode: start.DeviceCode,
+		clientID:   volc.OAuthClientID,
+		scope:      volc.OAuthScope,
+		interval:   interval,
+		expiresAt:  expiresAt,
+		nextPollAt: now,
+	}
+	m.loginMu.Unlock()
+
+	return pluginapi.AuthLoginStartResponse{
+		Provider:  ProviderID,
+		URL:       start.LoginURL(),
+		State:     state,
+		ExpiresAt: expiresAt,
+		Metadata: map[string]any{
+			"device_code": start.DeviceCode,
+			"user_code":   start.UserCode,
+			"client_id":   volc.OAuthClientID,
+			"scope":       volc.OAuthScope,
+			"interval":    int(interval.Seconds()),
+			"expires_at":  expiresAt.UTC().Format(time.RFC3339),
+		},
+	}, nil
+}
+
+// PollLogin checks the Volcengine SSO device flow with interval throttling,
+// then detects the user's Agent Plan subscription and fetches the Ark API key.
+func (m *Manager) PollLogin(ctx context.Context, req pluginapi.AuthLoginPollRequest) (pluginapi.AuthLoginPollResponse, error) {
+	now := m.now()
+	sess := m.loadLoginSession(req.State, req.Metadata, now)
+	if sess == nil {
+		return pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusError,
+			Message: "Volcengine login session not found or expired; please start login again",
+		}, nil
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.deviceCode == "" {
+		return pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusError,
+			Message: "Volcengine login session not found or expired; please start login again",
+		}, nil
+	}
+	if now.After(sess.expiresAt) {
+		m.deleteLoginSession(req.State)
+		return pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusError,
+			Message: "Volcengine login timed out; please start login again",
+		}, nil
+	}
+	if now.Before(sess.nextPollAt) {
+		return pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusPending,
+			Message: "Waiting for Volcengine SSO authorization...",
+		}, nil
+	}
+
+	m.mu.RLock()
+	cfg := m.cfg
+	m.mu.RUnlock()
+	region := cfg.Region
+	if region == "" {
+		region = config.DefaultRegion
+	}
+
+	timeout := cfg.RequestTimeout
+	if timeout <= 0 || timeout > 30*time.Second {
+		timeout = 30 * time.Second
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	client := m.volcClient(cfg, region)
+	tok, err := client.PollDeviceToken(reqCtx, sess.deviceCode)
+	if err != nil {
+		var transErr *volc.OAuthTransientError
+		if errors.As(err, &transErr) {
+			sess.transientErrors++
+			if sess.transientErrors <= maxTransientPollErrs {
+				sess.nextPollAt = now.Add(sess.interval)
+				return pluginapi.AuthLoginPollResponse{
+					Status:  pluginapi.AuthLoginStatusPending,
+					Message: "Waiting for Volcengine SSO authorization (temporary server retry)...",
+				}, nil
+			}
+		}
+		m.deleteLoginSession(req.State)
+		return pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusError,
+			Message: errclass.Redact(err.Error()),
+		}, nil
+	}
+
+	if tok.Pending {
+		if tok.SlowDown {
+			sess.interval += 5 * time.Second
+		}
+		sess.transientErrors = 0
+		sess.nextPollAt = now.Add(sess.interval)
+		return pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusPending,
+			Message: "Waiting for Volcengine SSO authorization...",
+		}, nil
+	}
+
+	// Token granted; clean up login session and provision Ark Agent Plan API key.
+	m.deleteLoginSession(req.State)
+
+	stsCreds := volc.Credentials{
+		AccessKeyID:     tok.AccessKeyID,
+		SecretAccessKey: tok.SecretAccessKey,
+		SessionToken:    tok.SessionToken,
+	}
+	plan, err := client.DetectPlan(reqCtx, stsCreds)
+	if err != nil {
+		return pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusError,
+			Message: formatPlanProvisionError("failed to verify Agent Plan subscription", err),
+		}, nil
+	}
+	if !plan.Active {
+		return pluginapi.AuthLoginPollResponse{
+			Status: pluginapi.AuthLoginStatusError,
+			Message: fmt.Sprintf(
+				"No active Volcengine Ark Agent Plan subscription found on this account. Subscribe or accept the Agent Plan agreement at %s, or configure an ark-... API key manually on the Volcengine Ark Plan settings page.",
+				agentPlanConsoleURL,
+			),
+		}, nil
+	}
+
+	apiKey, err := client.FetchAgentPlanAPIKey(reqCtx, stsCreds, plan.Edition, plan)
+	if err != nil {
+		return pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusError,
+			Message: formatPlanProvisionError("failed to fetch Agent Plan API key", err),
+		}, nil
+	}
+
+	expiresAt := now.Add(time.Duration(tok.ExpiresIn) * time.Second)
+	nextRefresh := volc.NextRefreshTime(now, expiresAt)
+	authID := oauthAuthID(tok.AccountID, tok.TRN, apiKey)
+	label := oauthAccountLabel(tok.AccountID, plan.Edition, plan.Tier)
+	clientID := sess.clientID
+	if clientID == "" {
+		clientID = volc.OAuthClientID
+	}
+
+	record := storedAuthRecord{
+		Type:         ProviderID,
+		ID:           authID,
+		Label:        label,
+		AuthMode:     authModeOAuth,
+		APIKey:       apiKey,
+		ClientID:     clientID,
+		RefreshToken: tok.RefreshToken,
+		STSAK:        tok.AccessKeyID,
+		STSSK:        tok.SecretAccessKey,
+		STSToken:     tok.SessionToken,
+		STSExpiresAt: expiresAt.UTC().Format(time.RFC3339),
+		AccountID:    tok.AccountID,
+		TRN:          tok.TRN,
+		Edition:      plan.Edition,
+		Tier:         plan.Tier,
+		SeatID:       plan.SeatID,
+		Region:       region,
+	}
+	rawJSON, err := json.Marshal(record)
+	if err != nil {
+		return pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusError,
+			Message: "failed to encode OAuth credential record",
+		}, nil
+	}
+
+	attrs := buildOAuthAttributes(record)
+	m.putCachedSTS(authID, cachedSTS{
+		creds:        stsCreds,
+		refreshToken: tok.RefreshToken,
+		expiresAt:    expiresAt,
+	})
+	m.activateFromOAuth(reqCtx, stsCreds, plan.Edition, plan.Tier)
+
+	return pluginapi.AuthLoginPollResponse{
+		Status:  pluginapi.AuthLoginStatusSuccess,
+		Message: "Volcengine Ark Plan login succeeded",
+		Auth: pluginapi.AuthData{
+			Provider:         ProviderID,
+			ID:               authID,
+			FileName:         authID + ".json",
+			Label:            label,
+			StorageJSON:      rawJSON,
+			Attributes:       attrs,
+			NextRefreshAfter: nextRefresh,
+		},
+	}, nil
+}
+
+// RefreshAuth refreshes STS credentials for OAuth auths and leaves manual API-key auths unchanged.
+func (m *Manager) RefreshAuth(ctx context.Context, req pluginapi.AuthRefreshRequest) (pluginapi.AuthRefreshResponse, error) {
+	var rec storedAuthRecord
+	if len(req.StorageJSON) > 0 {
+		_ = json.Unmarshal(req.StorageJSON, &rec)
+	}
+	mode := strings.ToLower(strings.TrimSpace(rec.AuthMode))
+	if mode == "" {
+		mode = strings.ToLower(strings.TrimSpace(req.Attributes["auth_mode"]))
+	}
+	if mode != authModeOAuth {
+		return pluginapi.AuthRefreshResponse{
+			Auth: pluginapi.AuthData{
+				Provider:    req.AuthProvider,
+				ID:          req.AuthID,
+				StorageJSON: req.StorageJSON,
+				Metadata:    req.Metadata,
+				Attributes:  req.Attributes,
+			},
+		}, nil
+	}
+
+	refreshToken := strings.TrimSpace(rec.RefreshToken)
+	if refreshToken == "" {
+		refreshToken = strings.TrimSpace(req.Attributes["refresh_token"])
+	}
+	clientID := strings.TrimSpace(rec.ClientID)
+	if clientID == "" {
+		clientID = strings.TrimSpace(req.Attributes["client_id"])
+	}
+	if clientID == "" {
+		clientID = volc.OAuthClientID
+	}
+	if refreshToken == "" {
+		return pluginapi.AuthRefreshResponse{}, fmt.Errorf("volcengine OAuth credential has no refresh_token; please log in again")
+	}
+
+	m.mu.RLock()
+	cfg := m.cfg
+	m.mu.RUnlock()
+	region := strings.TrimSpace(rec.Region)
+	if region == "" {
+		region = strings.TrimSpace(req.Attributes["region"])
+	}
+	if region == "" {
+		region = cfg.Region
+	}
+	if region == "" {
+		region = config.DefaultRegion
+	}
+
+	timeout := cfg.RequestTimeout
+	if timeout <= 0 || timeout > 30*time.Second {
+		timeout = 30 * time.Second
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	client := m.volcClient(cfg, region)
+	tok, err := client.RefreshDeviceToken(reqCtx, clientID, refreshToken)
+	if err != nil {
+		return pluginapi.AuthRefreshResponse{}, err
+	}
+
+	now := m.now()
+	expiresAt := now.Add(time.Duration(tok.ExpiresIn) * time.Second)
+	nextRefresh := volc.NextRefreshTime(now, expiresAt)
+
+	stsCreds := volc.Credentials{
+		AccessKeyID:     tok.AccessKeyID,
+		SecretAccessKey: tok.SecretAccessKey,
+		SessionToken:    tok.SessionToken,
+	}
+
+	if rec.Type == "" {
+		rec.Type = ProviderID
+	}
+	if rec.ID == "" {
+		rec.ID = req.AuthID
+	}
+	rec.AuthMode = authModeOAuth
+	rec.ClientID = clientID
+	rec.RefreshToken = tok.RefreshToken
+	rec.STSAK = tok.AccessKeyID
+	rec.STSSK = tok.SecretAccessKey
+	rec.STSToken = tok.SessionToken
+	rec.STSExpiresAt = expiresAt.UTC().Format(time.RFC3339)
+	rec.Region = region
+	if tok.AccountID != "" {
+		rec.AccountID = tok.AccountID
+	}
+	if tok.TRN != "" {
+		rec.TRN = tok.TRN
+	}
+	if rec.APIKey == "" {
+		rec.APIKey = strings.TrimSpace(req.Attributes["api_key"])
+	}
+	if rec.Edition == "" {
+		rec.Edition = strings.TrimSpace(req.Attributes["edition"])
+	}
+	if rec.Tier == "" {
+		rec.Tier = strings.TrimSpace(req.Attributes["tier"])
+	}
+	if rec.SeatID == "" {
+		rec.SeatID = strings.TrimSpace(req.Attributes["seat_id"])
+	}
+	if rec.APIKey == "" {
+		if plan, pErr := client.DetectPlan(reqCtx, stsCreds); pErr == nil && plan.Active {
+			rec.Edition = plan.Edition
+			rec.Tier = plan.Tier
+			rec.SeatID = plan.SeatID
+			if key, kErr := client.FetchAgentPlanAPIKey(reqCtx, stsCreds, plan.Edition, plan); kErr == nil {
+				rec.APIKey = key
+			}
+		}
+	}
+
+	rawJSON, err := json.Marshal(rec)
+	if err != nil {
+		return pluginapi.AuthRefreshResponse{}, fmt.Errorf("encode refreshed Volcengine OAuth record failed")
+	}
+	attrs := buildOAuthAttributes(rec)
+	m.putCachedSTS(rec.ID, cachedSTS{
+		creds:        stsCreds,
+		refreshToken: tok.RefreshToken,
+		expiresAt:    expiresAt,
+	})
+
+	label := strings.TrimSpace(rec.Label)
+	if label == "" {
+		label = oauthAccountLabel(rec.AccountID, rec.Edition, rec.Tier)
+	}
+	return pluginapi.AuthRefreshResponse{
+		Auth: pluginapi.AuthData{
+			Provider:         ProviderID,
+			ID:               rec.ID,
+			Label:            label,
+			StorageJSON:      rawJSON,
+			Metadata:         req.Metadata,
+			Attributes:       attrs,
+			NextRefreshAfter: nextRefresh,
+		},
+		NextRefreshAfter: nextRefresh,
+	}, nil
+}
+
+func formatPlanProvisionError(prefix string, err error) string {
+	detail := errclass.Redact(err.Error())
+	if volc.IsAuthOrPermissionError(err) || strings.Contains(strings.ToLower(detail), "agreement") || strings.Contains(strings.ToLower(detail), "no active") {
+		return fmt.Sprintf(
+			"%s: %s. Confirm your Agent Plan subscription and accept the service agreement at %s, or configure an ark-... API key manually on the Volcengine Ark Plan settings page.",
+			prefix, detail, agentPlanConsoleURL,
+		)
+	}
+	return fmt.Sprintf(
+		"%s: %s. You can also check %s or configure an ark-... API key manually on the Volcengine Ark Plan settings page.",
+		prefix, detail, agentPlanConsoleURL,
+	)
+}
+
+func buildOAuthAttributes(rec storedAuthRecord) map[string]string {
+	attrs := map[string]string{
+		"api_key":   rec.APIKey,
+		"auth_mode": authModeOAuth,
+		"region":    rec.Region,
+	}
+	setIfNonEmpty(attrs, "client_id", rec.ClientID)
+	setIfNonEmpty(attrs, "refresh_token", rec.RefreshToken)
+	setIfNonEmpty(attrs, "sts_ak", rec.STSAK)
+	setIfNonEmpty(attrs, "sts_sk", rec.STSSK)
+	setIfNonEmpty(attrs, "sts_token", rec.STSToken)
+	setIfNonEmpty(attrs, "sts_expires_at", rec.STSExpiresAt)
+	setIfNonEmpty(attrs, "account_id", rec.AccountID)
+	setIfNonEmpty(attrs, "trn", rec.TRN)
+	setIfNonEmpty(attrs, "edition", rec.Edition)
+	setIfNonEmpty(attrs, "tier", rec.Tier)
+	setIfNonEmpty(attrs, "seat_id", rec.SeatID)
+	return attrs
+}
+
+func setIfNonEmpty(m map[string]string, k, v string) {
+	if s := strings.TrimSpace(v); s != "" {
+		m[k] = s
+	}
+}
+
+func newLoginState(deviceCode string) string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	sum := sha256.Sum256([]byte(deviceCode))
+	return hex.EncodeToString(sum[:16])
+}
+
+func (m *Manager) loadLoginSession(state string, meta map[string]any, now time.Time) *oauthLoginSession {
+	m.loginMu.Lock()
+	defer m.loginMu.Unlock()
+	if m.loginSessions != nil {
+		if s, ok := m.loginSessions[state]; ok {
+			return s
+		}
+	}
+	if len(meta) == 0 {
+		return nil
+	}
+	dc, _ := meta["device_code"].(string)
+	dc = strings.TrimSpace(dc)
+	if dc == "" {
+		return nil
+	}
+	clientID, _ := meta["client_id"].(string)
+	if clientID == "" {
+		clientID = volc.OAuthClientID
+	}
+	scope, _ := meta["scope"].(string)
+	if scope == "" {
+		scope = volc.OAuthScope
+	}
+	intervalSec := 5
+	switch v := meta["interval"].(type) {
+	case float64:
+		if int(v) > 0 {
+			intervalSec = int(v)
+		}
+	case int:
+		if v > 0 {
+			intervalSec = v
+		}
+	}
+	expiresAt := now.Add(10 * time.Minute)
+	if s, ok := meta["expires_at"].(string); ok {
+		if parsed, err := time.Parse(time.RFC3339, s); err == nil {
+			expiresAt = parsed
+		}
+	}
+	sess := &oauthLoginSession{
+		deviceCode: dc,
+		clientID:   clientID,
+		scope:      scope,
+		interval:   time.Duration(intervalSec) * time.Second,
+		expiresAt:  expiresAt,
+		nextPollAt: now,
+	}
+	if m.loginSessions == nil {
+		m.loginSessions = make(map[string]*oauthLoginSession)
+	}
+	m.loginSessions[state] = sess
+	return sess
+}
+
+func (m *Manager) deleteLoginSession(state string) {
+	m.loginMu.Lock()
+	delete(m.loginSessions, state)
+	m.loginMu.Unlock()
+}
+
+func (m *Manager) pruneExpiredLoginSessionsLocked(now time.Time) {
+	for k, s := range m.loginSessions {
+		if now.After(s.expiresAt) {
+			delete(m.loginSessions, k)
+		}
+	}
+}
+
+func oauthAuthID(accountID, trn, apiKey string) string {
+	seed := strings.TrimSpace(accountID)
+	if seed == "" {
+		seed = strings.TrimSpace(trn)
+	}
+	if seed != "" {
+		safe := strings.Map(func(r rune) rune {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+				return r
+			}
+			return '-'
+		}, seed)
+		safe = strings.Trim(safe, "-")
+		if safe != "" && len(safe) <= 48 {
+			return oauthAuthPrefix + safe
+		}
+	}
+	sum := sha256.Sum256([]byte(apiKey))
+	return oauthAuthPrefix + hex.EncodeToString(sum[:16])
+}
+
+func oauthAccountLabel(accountID, edition, tier string) string {
+	plan := formatAgentPlanName(edition, tier, "")
+	if id := strings.TrimSpace(accountID); id != "" {
+		return fmt.Sprintf("%s (%s)", plan, id)
+	}
+	return plan
+}
+
+func accountLabel(cfg config.Config, key, existing string, fallbackIndex int) string {
+	index, configured := fallbackIndex, ""
+	for i, entry := range cfg.APIKeys {
+		if entry.Value == key {
+			configured = strings.TrimSpace(entry.Name)
+			index = i
+			break
+		}
+	}
+	label := strings.TrimSpace(existing)
+	base := configured
+	if base == "" {
+		if label != "" && !generatedAccountLabel(label) {
+			return label
+		}
+		base = DefaultCredentialName
+		if len(cfg.APIKeys) > 1 {
+			base = fmt.Sprintf("%s-%d", DefaultCredentialName, index+1)
+		}
+	}
+	if label != "" && sameLabelFamily(label, base) {
+		return label
+	}
+	return base
+}
+
+func sameLabelFamily(label, base string) bool {
+	root := base
+	if i := strings.LastIndexByte(base, '-'); i > 0 {
+		if _, err := strconv.Atoi(base[i+1:]); err == nil {
+			root = base[:i]
+		}
+	}
+	l, r := strings.ToLower(label), strings.ToLower(root)
+	if l == strings.ToLower(base) || l == r {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(l, r+"-")
+	if !ok || suffix == "" {
+		return false
+	}
+	_, err := strconv.Atoi(suffix)
+	return err == nil
+}
+
+func generatedAccountLabel(label string) bool {
+	switch {
+	case label == DefaultCredentialName:
+		return true
+	case strings.HasPrefix(label, DefaultCredentialName+"-") && numericSuffix(label, DefaultCredentialName+"-"):
+		return true
+	case strings.HasPrefix(label, managedAuthPrefix):
+		return true
+	}
+	return false
+}
+
+func labelTaken(taken map[string]struct{}, label string) bool {
+	_, ok := taken[strings.ToLower(label)]
+	return ok
+}
+
+func uniqueLabel(base string, taken map[string]struct{}) string {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		base = DefaultCredentialName
+	}
+	if !labelTaken(taken, base) {
+		return base
+	}
+	root, n := base, 1
+	if i := strings.LastIndexByte(base, '-'); i > 0 && i < len(base)-1 {
+		if v, err := strconv.Atoi(base[i+1:]); err == nil && v > 0 {
+			root, n = base[:i], v
+		}
+	}
+	for {
+		n++
+		candidate := fmt.Sprintf("%s-%d", root, n)
+		if !labelTaken(taken, candidate) {
+			return candidate
+		}
+	}
+}
+
+func numericSuffix(label, prefix string) bool {
+	_, err := strconv.Atoi(strings.TrimPrefix(label, prefix))
+	return err == nil
+}
