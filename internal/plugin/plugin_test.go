@@ -759,6 +759,94 @@ func TestManagementSettingsAndModelsEndpoint(t *testing.T) {
 	}
 }
 
+func TestExecutePromptCacheKeyAutoFillAndPreserveClientValue(t *testing.T) {
+	host := newFakeHost(t)
+	var capturedBodies []string
+	host.httpHandler = func(req hostHTTPReq) (pluginapi.HTTPResponse, error) {
+		capturedBodies = append(capturedBodies, string(req.Body))
+		return pluginapi.HTTPResponse{
+			StatusCode: 200,
+			Body:       []byte(`{"id":"ok","model":"doubao-seed-2.1-pro","choices":[]}`),
+		}, nil
+	}
+	mgr := NewManager(NewHostBridge(host.call))
+	defer func() { _, _ = mgr.HandleCall(pluginabi.MethodPluginShutdown, nil) }()
+	registerPlugin(t, mgr, "api-keys:\n  - ark-cache-test-key-1234\n")
+
+	// 1. OpenAI Chat without prompt_cache_key + canonical_session_id -> auto-filled opaque key.
+	req1, _ := json.Marshal(executorRequest{
+		ExecutorRequest: pluginapi.ExecutorRequest{
+			Model:           "ark-plan/doubao-seed-2.1-pro",
+			SourceFormat:    "openai",
+			OriginalRequest: []byte(`{"model":"ark-plan/doubao-seed-2.1-pro","messages":[{"role":"user","content":"hi"}]}`),
+			AuthProvider:    ProviderID,
+			AuthAttributes:  map[string]string{"api_key": "ark-cache-test-key-1234"},
+			Metadata:        map[string]any{"canonical_session_id": "sess-user-phone-13800138000"},
+		},
+	})
+	if env := decodeTestEnvelope(t, mustInvoke(t, mgr, pluginabi.MethodExecutorExecute, req1), nil); !env.OK {
+		t.Fatalf("req1 failed: %+v", env.Error)
+	}
+
+	// 2. OpenAI Responses WITH client prompt_cache_key -> preserved verbatim.
+	req2, _ := json.Marshal(executorRequest{
+		ExecutorRequest: pluginapi.ExecutorRequest{
+			Model:           "ark-plan/doubao-seed-2.1-pro",
+			SourceFormat:    "openai-response",
+			OriginalRequest: []byte(`{"model":"ark-plan/doubao-seed-2.1-pro","prompt_cache_key":"my-own-key","input":"hi"}`),
+			AuthProvider:    ProviderID,
+			AuthAttributes:  map[string]string{"api_key": "ark-cache-test-key-1234"},
+			Headers:         http.Header{"x-session-id": {"hdr-session-2"}},
+		},
+	})
+	if env := decodeTestEnvelope(t, mustInvoke(t, mgr, pluginabi.MethodExecutorExecute, req2), nil); !env.OK {
+		t.Fatalf("req2 failed: %+v", env.Error)
+	}
+
+	// 3. Claude Messages with session header -> never injects prompt_cache_key.
+	req3, _ := json.Marshal(executorRequest{
+		ExecutorRequest: pluginapi.ExecutorRequest{
+			Model:           "ark-plan/doubao-seed-2.1-pro",
+			SourceFormat:    "claude",
+			OriginalRequest: []byte(`{"model":"ark-plan/doubao-seed-2.1-pro","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`),
+			AuthProvider:    ProviderID,
+			AuthAttributes:  map[string]string{"api_key": "ark-cache-test-key-1234"},
+			Headers:         http.Header{"x-claude-code-session-id": {"cc-session-3"}},
+		},
+	})
+	if env := decodeTestEnvelope(t, mustInvoke(t, mgr, pluginabi.MethodExecutorExecute, req3), nil); !env.OK {
+		t.Fatalf("req3 failed: %+v", env.Error)
+	}
+
+	if len(capturedBodies) != 3 {
+		t.Fatalf("expected 3 captured bodies, got %d", len(capturedBodies))
+	}
+	var b1, b2, b3 map[string]any
+	_ = json.Unmarshal([]byte(capturedBodies[0]), &b1)
+	_ = json.Unmarshal([]byte(capturedBodies[1]), &b2)
+	_ = json.Unmarshal([]byte(capturedBodies[2]), &b3)
+
+	key1, _ := b1["prompt_cache_key"].(string)
+	if !strings.HasPrefix(key1, "cpa_") || len(key1) != 36 || strings.Contains(key1, "13800138000") {
+		t.Fatalf("expected hashed opaque prompt_cache_key, got %q", key1)
+	}
+	if b2["prompt_cache_key"] != "my-own-key" {
+		t.Fatalf("client prompt_cache_key overwritten: %v", b2["prompt_cache_key"])
+	}
+	if _, has := b3["prompt_cache_key"]; has {
+		t.Fatalf("claude request must not get prompt_cache_key: %s", capturedBodies[2])
+	}
+}
+
+func mustInvoke(t *testing.T, mgr *Manager, method string, req []byte) []byte {
+	t.Helper()
+	out, err := mgr.HandleCall(method, req)
+	if err != nil {
+		t.Fatalf("%s err = %v", method, err)
+	}
+	return out
+}
+
 func okRPC(result any) pluginapi.HTTPResponse {
 	b, _ := json.Marshal(map[string]any{"Result": result})
 	return pluginapi.HTTPResponse{StatusCode: 200, Body: b}

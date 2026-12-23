@@ -2,6 +2,8 @@ package plugin
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -99,7 +101,7 @@ func (m *Manager) handleExecute(request []byte) ([]byte, error) {
 	if res == nil {
 		return failEnv, nil
 	}
-	upstreamBody, eErr := wire.RewriteRequestModel(res.rec.ShortID, req.OriginalRequest, req.SourceFormat)
+	upstreamBody, eErr := wire.PrepareRequest(res.rec.ShortID, resolvePromptCacheKey(req), req.OriginalRequest, req.SourceFormat)
 	if eErr != nil {
 		return classEnvelope(eErr), nil
 	}
@@ -137,7 +139,7 @@ func (m *Manager) executeStream(req executorRequest) ([]byte, error) {
 	if res == nil {
 		return failEnv, nil
 	}
-	upstreamBody, eErr := wire.RewriteRequestModel(res.rec.ShortID, req.OriginalRequest, req.SourceFormat)
+	upstreamBody, eErr := wire.PrepareRequest(res.rec.ShortID, resolvePromptCacheKey(req), req.OriginalRequest, req.SourceFormat)
 	if eErr != nil {
 		return classEnvelope(eErr), nil
 	}
@@ -271,6 +273,37 @@ func buildUpstreamHeaders(req executorRequest, key string) http.Header {
 		}
 	}
 	return h
+}
+
+// resolvePromptCacheKey derives an opaque per-session prompt_cache_key for
+// Volcengine Ark Chat and Responses implicit cache routing affinity.
+// Messages API does not accept prompt_cache_key and always returns "".
+func resolvePromptCacheKey(req executorRequest) string {
+	if req.SourceFormat != "openai" && req.SourceFormat != "openai-response" {
+		return ""
+	}
+	raw := ""
+	for _, name := range []string{
+		"X-Session-Affinity",
+		"X-Claude-Code-Session-Id",
+		"X-Session-Id",
+		"Session-Id",
+	} {
+		if v := headerGetFold(req.Headers, name); v != "" {
+			raw = v
+			break
+		}
+	}
+	if raw == "" {
+		if sid, ok := req.Metadata["canonical_session_id"].(string); ok {
+			raw = strings.TrimSpace(sid)
+		}
+	}
+	if raw == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return "cpa_" + hex.EncodeToString(sum[:16])
 }
 
 // headerGetFold reads a header case-insensitively even when req.Headers was

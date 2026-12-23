@@ -23,7 +23,7 @@ const (
 	pluginName        = "volcengine-ark-plan-cpa"
 	pluginDisplayName = "Volcengine Ark Plan"
 	pluginAuthor      = "nix18"
-	pluginVersion     = "0.1.1"
+	pluginVersion     = "0.1.2"
 	githubRepoURL     = "https://github.com/nix18/volcengine-ark-plan-cpa"
 	pluginLogo        = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI1MTIiIGhlaWdodD0iNTEyIiB2aWV3Qm94PSIwIDAgNTEyIDUxMiIgZmlsbD0ibm9uZSI+PHJlY3Qgd2lkdGg9IjUxMiIgaGVpZ2h0PSI1MTIiIHJ4PSI5NiIgZmlsbD0iIzE2NjRGRiIvPjxwYXRoIGQ9Ik0yNTYgOTZMNDA4IDM4NEgzNDBMMjU2IDIyMEwxNzIgMzg0SDEwNEwyNTYgOTZaIiBmaWxsPSJ3aGl0ZSIvPjxwYXRoIGQ9Ik0yNTYgMjc2TDMwNCAzODRIMjA4TDI1NiAyNzZaIiBmaWxsPSIjOTRCRkZGIi8+PC9zdmc+"
 )

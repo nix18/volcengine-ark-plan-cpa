@@ -15,6 +15,14 @@ import (
 // RewriteRequestModel replaces the top-level "model" field of a JSON request
 // body with wireModel while keeping every other field byte-exact.
 func RewriteRequestModel(wireModel string, body []byte, formatLabel string) ([]byte, *errclass.Error) {
+	return PrepareRequest(wireModel, "", body, formatLabel)
+}
+
+// PrepareRequest rewrites top-level "model" to wireModel and, for OpenAI Chat
+// ("openai") and Responses ("openai-response") formats, fills top-level
+// "prompt_cache_key" when promptCacheKey is non-empty and the client did not
+// already supply a non-empty value.
+func PrepareRequest(wireModel, promptCacheKey string, body []byte, formatLabel string) ([]byte, *errclass.Error) {
 	var req map[string]json.RawMessage
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, errclass.Translation("malformed " + formatLabel + " request JSON: " + err.Error())
@@ -26,15 +34,55 @@ func RewriteRequestModel(wireModel string, body []byte, formatLabel string) ([]b
 	if err != nil {
 		return nil, errclass.Translation("model id cannot be represented as JSON")
 	}
+
+	needModel := true
 	if raw, ok := req["model"]; ok && bytes.Equal(raw, encodedModel) {
+		needModel = false
+	}
+
+	needCacheKey := false
+	var encodedCacheKey json.RawMessage
+	if promptCacheKey != "" && (formatLabel == "openai" || formatLabel == "openai-response") {
+		if !hasNonEmptyPromptCacheKey(req) {
+			encodedCacheKey, err = json.Marshal(promptCacheKey)
+			if err != nil {
+				return nil, errclass.Translation("prompt_cache_key cannot be represented as JSON")
+			}
+			needCacheKey = true
+		}
+	}
+
+	if !needModel && !needCacheKey {
 		return body, nil
 	}
-	req["model"] = encodedModel
+	if needModel {
+		req["model"] = encodedModel
+	}
+	if needCacheKey {
+		req["prompt_cache_key"] = encodedCacheKey
+	}
 	out, err := json.Marshal(req)
 	if err != nil {
 		return nil, errclass.Translation("failed to encode request body")
 	}
 	return out, nil
+}
+
+func hasNonEmptyPromptCacheKey(req map[string]json.RawMessage) bool {
+	raw, exists := req["prompt_cache_key"]
+	if !exists {
+		return false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return strings.TrimSpace(s) != ""
+	}
+	// Preserve any non-null, non-string value the client explicitly supplied.
+	return true
 }
 
 // UpstreamStatusError parses a Volcengine/OpenAI/Anthropic error response body

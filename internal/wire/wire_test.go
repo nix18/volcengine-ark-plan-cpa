@@ -24,6 +24,57 @@ func TestRewriteRequestModel(t *testing.T) {
 	}
 }
 
+func TestPrepareRequestPromptCacheKey(t *testing.T) {
+	// 1. Injects prompt_cache_key for openai & openai-response when absent.
+	body := []byte(`{"model":"ark-plan/glm-5.4","messages":[{"role":"user","content":"hi"}]}`)
+	for _, format := range []string{"openai", "openai-response"} {
+		out, eErr := PrepareRequest("glm-5.4", "cpa_abc123", body, format)
+		if eErr != nil {
+			t.Fatalf("%s PrepareRequest err = %v", format, eErr)
+		}
+		var m map[string]any
+		_ = json.Unmarshal(out, &m)
+		if m["prompt_cache_key"] != "cpa_abc123" {
+			t.Fatalf("%s prompt_cache_key = %v, want cpa_abc123", format, m["prompt_cache_key"])
+		}
+	}
+
+	// 2. Never overwrites a client-provided prompt_cache_key.
+	withExisting := []byte(`{"model":"glm-5.4","prompt_cache_key":"client-custom-key","messages":[]}`)
+	out, eErr := PrepareRequest("glm-5.4", "cpa_should_not_override", withExisting, "openai")
+	if eErr != nil {
+		t.Fatalf("existing key err = %v", eErr)
+	}
+	var m map[string]any
+	_ = json.Unmarshal(out, &m)
+	if m["prompt_cache_key"] != "client-custom-key" {
+		t.Fatalf("client prompt_cache_key was overwritten: %v", m["prompt_cache_key"])
+	}
+
+	// 3. Fills when client sent null or empty prompt_cache_key.
+	withEmpty := []byte(`{"model":"glm-5.4","prompt_cache_key":"","messages":[]}`)
+	out, eErr = PrepareRequest("glm-5.4", "cpa_filled", withEmpty, "openai-response")
+	if eErr != nil {
+		t.Fatalf("empty key err = %v", eErr)
+	}
+	m = nil
+	_ = json.Unmarshal(out, &m)
+	if m["prompt_cache_key"] != "cpa_filled" {
+		t.Fatalf("expected empty prompt_cache_key to be filled, got %v", m["prompt_cache_key"])
+	}
+
+	// 4. Never injects prompt_cache_key for Anthropic Messages ("claude").
+	out, eErr = PrepareRequest("glm-5.4", "cpa_abc123", body, "claude")
+	if eErr != nil {
+		t.Fatalf("claude err = %v", eErr)
+	}
+	m = nil
+	_ = json.Unmarshal(out, &m)
+	if _, exists := m["prompt_cache_key"]; exists {
+		t.Fatalf("claude must not receive prompt_cache_key: %s", string(out))
+	}
+}
+
 func TestModelRewriterPreservesAutoResolution(t *testing.T) {
 	rw := NewModelRewriter("ark-plan/doubao-seed-2.1-pro", "doubao-seed-2.1-pro")
 	echoed := []byte(`{"id":"1","model":"doubao-seed-2.1-pro","choices":[]}`)
