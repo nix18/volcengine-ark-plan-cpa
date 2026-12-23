@@ -3,6 +3,9 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"html"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,7 +17,9 @@ import (
 
 const (
 	settingsResourcePath = "/settings"
+	deviceResourcePath   = "/device"
 	modelsRoutePath      = "/volcengine-ark-plan/models"
+	oauthSessionPath     = "/volcengine-ark-plan/oauth/session"
 	settingsMenuLabel    = pluginDisplayName
 )
 
@@ -26,17 +31,35 @@ func (m *Manager) handleManagementRegister(request []byte) ([]byte, error) {
 		if err := json.Unmarshal(request, &req); err != nil {
 			return ErrEnvelope("invalid_request", "malformed management registration request body"), nil
 		}
+		if base := strings.TrimSpace(req.ResourceBasePath); base != "" {
+			m.mu.Lock()
+			m.resourceBasePath = strings.TrimRight(base, "/")
+			m.mu.Unlock()
+		}
 	}
-	routes := []map[string]string{{
-		"Method":      "GET",
-		"Path":        modelsRoutePath,
-		"Description": "Volcengine Ark Agent Plan model catalog for the settings page",
-	}}
-	resources := []map[string]string{{
-		"Path":        settingsResourcePath,
-		"Menu":        settingsMenuLabel,
-		"Description": settingsMenuLabel,
-	}}
+	routes := []map[string]string{
+		{
+			"Method":      "GET",
+			"Path":        modelsRoutePath,
+			"Description": "Volcengine Ark Agent Plan model catalog for the settings page",
+		},
+		{
+			"Method":      "GET",
+			"Path":        oauthSessionPath,
+			"Description": "Volcengine SSO OAuth device-code details for an active login state",
+		},
+	}
+	resources := []map[string]string{
+		{
+			"Path":        settingsResourcePath,
+			"Menu":        settingsMenuLabel,
+			"Description": settingsMenuLabel,
+		},
+		{
+			"Path":        deviceResourcePath,
+			"Description": "Volcengine SSO device code helper page",
+		},
+	}
 	return okEnvelope(map[string]any{"routes": routes, "resources": resources}), nil
 }
 
@@ -53,6 +76,10 @@ func (m *Manager) handleManagementRequest(request []byte) ([]byte, error) {
 	switch {
 	case strings.HasSuffix(req.Path, modelsRoutePath):
 		return okEnvelope(m.modelsResponse()), nil
+	case strings.HasSuffix(req.Path, oauthSessionPath):
+		return okEnvelope(m.oauthSessionResponse(req.Query)), nil
+	case strings.HasSuffix(req.Path, deviceResourcePath):
+		return okEnvelope(m.deviceCodePage(req.Query)), nil
 	case strings.HasSuffix(req.Path, settingsResourcePath):
 		return okEnvelope(settingsPage()), nil
 	}
@@ -61,6 +88,76 @@ func (m *Manager) handleManagementRequest(request []byte) ([]byte, error) {
 		Headers:    map[string][]string{"Content-Type": {"text/plain; charset=utf-8"}},
 		Body:       []byte("not found"),
 	}), nil
+}
+
+func (m *Manager) oauthSessionResponse(query url.Values) pluginapi.ManagementResponse {
+	state := strings.TrimSpace(query.Get("state"))
+	userCode, verifyURI, expiresAt, ok := m.lookupLoginDisplay(state)
+	if !ok {
+		body, _ := json.Marshal(map[string]string{"error": "login session not found or expired"})
+		return pluginapi.ManagementResponse{
+			StatusCode: 404,
+			Headers: map[string][]string{
+				"Content-Type":  {"application/json; charset=utf-8"},
+				"Cache-Control": {"no-store"},
+			},
+			Body: body,
+		}
+	}
+	remSec := int(expiresAt.Sub(m.now()).Seconds())
+	if remSec < 0 {
+		remSec = 0
+	}
+	body, _ := json.Marshal(map[string]any{
+		"userCode":        userCode,
+		"verificationUri": verifyURI,
+		"expiresAt":       expiresAt.UTC().Format(time.RFC3339),
+		"expiresIn":       remSec,
+	})
+	return pluginapi.ManagementResponse{
+		StatusCode: 200,
+		Headers: map[string][]string{
+			"Content-Type":  {"application/json; charset=utf-8"},
+			"Cache-Control": {"no-store"},
+		},
+		Body: body,
+	}
+}
+
+func (m *Manager) deviceCodePage(query url.Values) pluginapi.ManagementResponse {
+	state := strings.TrimSpace(query.Get("state"))
+	userCode, verifyURI, expiresAt, ok := m.lookupLoginDisplay(state)
+	if !ok {
+		return pluginapi.ManagementResponse{
+			StatusCode: 200,
+			Headers: map[string][]string{
+				"Content-Type":  {"text/html; charset=utf-8"},
+				"Cache-Control": {"no-store"},
+			},
+			Body: []byte(deviceExpiredHTML),
+		}
+	}
+	remSec := int(expiresAt.Sub(m.now()).Seconds())
+	if remSec < 0 {
+		remSec = 0
+	}
+	uriJSON, _ := json.Marshal(verifyURI)
+	codeJSON, _ := json.Marshal(userCode)
+	r := strings.NewReplacer(
+		"__USER_CODE_HTML__", html.EscapeString(userCode),
+		"__VERIFY_URI_HTML__", html.EscapeString(verifyURI),
+		"__USER_CODE_JSON__", string(codeJSON),
+		"__VERIFY_URI_JSON__", string(uriJSON),
+		"__EXPIRES_SEC__", strconv.Itoa(remSec),
+	)
+	return pluginapi.ManagementResponse{
+		StatusCode: 200,
+		Headers: map[string][]string{
+			"Content-Type":  {"text/html; charset=utf-8"},
+			"Cache-Control": {"no-store"},
+		},
+		Body: []byte(r.Replace(deviceCodePageHTML)),
+	}
 }
 
 type catalogModel struct {
@@ -232,10 +329,23 @@ const settingsPageHTML = `<!doctype html>
 </section>
 
 <div id="form" hidden>
-  <div class="callout">
-    <strong>推荐方式：火山引擎 OAuth 浏览器一键登录</strong><br>
-    <span class="muted">直接在 CPA 面板的凭证登录页选择 volcengine-ark-plan 即可完成火山引擎 SSO 登录，自动获取 Agent Plan API Key、动态模型目录与实时额度，无需在此手动填写 Key。</span>
-  </div>
+  <section id="oauth-card">
+    <h2>火山 SSO OAuth 一键登录（推荐）</h2>
+    <p class="muted" style="margin:0 0 10px">点击下方按钮生成 8 位设备授权码，复制到火山引擎授权页确认即可自动获取 Agent Plan API Key、动态模型目录与 5h/周/月额度，并自动续期 STS。</p>
+    <div class="bar">
+      <button id="oauth-start" class="b primary" type="button">开始火山 SSO 登录</button>
+      <span id="oauth-status" class="muted"></span>
+    </div>
+    <div id="oauth-box" class="callout" hidden style="margin-bottom:0">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px">
+        <span class="muted">设备授权码：</span>
+        <strong id="oauth-code" style="font-size:24px;letter-spacing:3px;font-family:ui-monospace,Consolas,monospace"></strong>
+        <button id="oauth-copy" class="b" type="button">复制授权码</button>
+        <button id="oauth-open" class="b primary" type="button">复制并前往火山授权</button>
+      </div>
+      <div id="oauth-hint" class="muted" style="margin-top:8px"></div>
+    </div>
+  </section>
 
   <section>
     <h2>手动 API Key（可选，与 OAuth 凭证共存）</h2>
@@ -337,6 +447,7 @@ const settingsPageHTML = `<!doctype html>
   })();
   var CONFIG_URL = '/v0/management/plugins/' + encodeURIComponent(PLUGIN_ID) + '/config';
   var MODELS_URL = '/v0/management/volcengine-ark-plan/models';
+  var OAUTH_SESSION_URL = '/v0/management/volcengine-ark-plan/oauth/session';
   var SESSION_KEY = 'volcengine-ark-plan-settings-key';
   var DEFAULTS = { 'request-timeout': '5m', 'stream-idle-timeout': '5m', 'max-stream-duration': '30m' };
   function $(id) { return document.getElementById(id); }
@@ -366,8 +477,17 @@ const settingsPageHTML = `<!doctype html>
     'CPA 管理密钥 / CPAMP 管理员密钥': 'CPA management key / CPAMP admin key',
     '本次浏览器会话记住': 'Remember for this browser session',
     '连接': 'Connect',
-    '推荐方式：火山引擎 OAuth 浏览器一键登录': 'Recommended: One-click Volcengine OAuth Login',
-    '直接在 CPA 面板的凭证登录页选择 volcengine-ark-plan 即可完成火山引擎 SSO 登录，自动获取 Agent Plan API Key、动态模型目录与实时额度，无需在此手动填写 Key。': 'Select volcengine-ark-plan in CPA\'s credential login panel to complete Volcengine SSO login. It automatically provisions the Agent Plan API key, dynamic model catalog, and live quota without entering keys below.',
+    '火山 SSO OAuth 一键登录（推荐）': 'Volcengine SSO OAuth Login (Recommended)',
+    '点击下方按钮生成 8 位设备授权码，复制到火山引擎授权页确认即可自动获取 Agent Plan API Key、动态模型目录与 5h/周/月额度，并自动续期 STS。': 'Generate an 8-character device code, paste it on the Volcengine authorization page to automatically fetch your Agent Plan API key, dynamic catalog, and 5h/weekly/monthly quotas.',
+    '开始火山 SSO 登录': 'Start Volcengine SSO Login',
+    '设备授权码：': 'Device Code:',
+    '复制授权码': 'Copy Code',
+    '复制并前往火山授权': 'Copy & Open Volcengine Auth',
+    '正在发起授权…': 'Starting login…',
+    '已复制授权码': 'Code copied',
+    '等待在火山引擎页面确认授权…': 'Waiting for authorization on Volcengine…',
+    '登录成功，凭证已自动保存。': 'Login succeeded. Credential saved.',
+    '授权失败：{detail}': 'Login failed: {detail}',
     '手动 API Key（可选，与 OAuth 凭证共存）': 'Manual API Keys (optional; coexists with OAuth credentials)',
     '＋ 添加 Key': '+ Add key',
     '填写方舟 Agent Plan API Key（ark-...）。如需在手动 Key 模式下查询配额或拉取动态模型目录，可同时填写只读 IAM Access Key / Secret Key。': 'Enter an Ark Agent Plan API key (ark-...). Optionally add read-only IAM Access Key / Secret Key for quota lookup and dynamic model discovery.',
@@ -878,11 +998,165 @@ const settingsPageHTML = `<!doctype html>
   $('change-key').addEventListener('click', function () { try { window.sessionStorage.removeItem(SESSION_KEY); } catch (e) {} S.key = ''; showAuth(''); });
   window.addEventListener('beforeunload', function (ev) { if (Object.keys(S.dirty).length) { ev.preventDefault(); ev.returnValue = ''; } });
 
+  var oauthPollTimer = null;
+  var oauthCurrent = null;
+  function stopOAuthPoll() { if (oauthPollTimer) { clearInterval(oauthPollTimer); oauthPollTimer = null; } }
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).catch(function () {});
+    }
+    var ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); } catch (e) {}
+    document.body.removeChild(ta);
+    return Promise.resolve();
+  }
+  function startOAuth() {
+    stopOAuthPoll();
+    var btn = $('oauth-start'); btn.disabled = true;
+    $('oauth-status').textContent = t('正在发起授权…');
+    $('oauth-status').className = 'muted';
+    $('oauth-box').hidden = true;
+    api('GET', '/v8/management/oauth/auth-url?provider=volcengine-ark-plan&is_webui=true').then(function (r) {
+      if (!r.ok) return api('GET', '/v0/management/volcengine-ark-plan-auth-url?is_webui=true');
+      return r;
+    }).then(function (r) {
+      if (!r.ok || !r.data || !r.data.state) {
+        $('oauth-status').textContent = t('授权失败：{detail}', { detail: (r.data && r.data.error) || ('HTTP ' + r.status) });
+        $('oauth-status').className = 'err';
+        return;
+      }
+      var state = r.data.state;
+      return api('GET', OAUTH_SESSION_URL + '?state=' + encodeURIComponent(state)).then(function (sr) {
+        if (!sr.ok || !sr.data || !sr.data.userCode) {
+          $('oauth-status').textContent = t('授权失败：{detail}', { detail: (sr.data && sr.data.error) || ('HTTP ' + sr.status) });
+          $('oauth-status').className = 'err';
+          return;
+        }
+        oauthCurrent = { state: state, code: sr.data.userCode, uri: sr.data.verificationUri };
+        $('oauth-code').textContent = sr.data.userCode;
+        $('oauth-hint').textContent = sr.data.verificationUri;
+        $('oauth-box').hidden = false;
+        $('oauth-status').textContent = t('等待在火山引擎页面确认授权…');
+        oauthPollTimer = setInterval(function () {
+          api('GET', '/v0/management/get-auth-status?state=' + encodeURIComponent(state)).then(function (pr) {
+            if (!pr.ok || !pr.data) return;
+            if (pr.data.status === 'ok') {
+              stopOAuthPoll();
+              $('oauth-status').textContent = t('登录成功，凭证已自动保存。');
+              $('oauth-status').className = 'ok';
+            } else if (pr.data.status === 'error') {
+              stopOAuthPoll();
+              $('oauth-status').textContent = t('授权失败：{detail}', { detail: pr.data.error || 'unknown error' });
+              $('oauth-status').className = 'err';
+            }
+          });
+        }, 2500);
+      });
+    }, function (err) {
+      $('oauth-status').textContent = t('授权失败：{detail}', { detail: err });
+      $('oauth-status').className = 'err';
+    }).then(function () { btn.disabled = false; });
+  }
+  $('oauth-start').addEventListener('click', startOAuth);
+  $('oauth-copy').addEventListener('click', function () {
+    if (!oauthCurrent) return;
+    copyText(oauthCurrent.code).then(function () { $('oauth-status').textContent = t('已复制授权码'); });
+  });
+  $('oauth-open').addEventListener('click', function () {
+    if (!oauthCurrent) return;
+    copyText(oauthCurrent.code);
+    window.open(oauthCurrent.uri, '_blank', 'noopener');
+    $('oauth-status').textContent = t('等待在火山引擎页面确认授权…');
+  });
+
   var pk = panelKey();
   if (pk) connect(pk, 'panel').then(function (ok) { if (!ok) { var sk = sessionKey(); if (sk) connect(sk, 'manual'); } });
   else { var sk = sessionKey(); if (sk) connect(sk, 'manual'); else showAuth(''); }
 })();
 </script>
+</body>
+</html>
+`
+
+const deviceCodePageHTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>火山引擎设备授权码</title>
+<style>
+ :root { color-scheme: light dark; --bg: #ffffff; --fg: #1f2328; --muted: #6b7280; --line: rgba(127,127,127,.28); --card: rgba(127,127,127,.06); --accent: #1664ff; --ok: #16a34a; }
+ @media (prefers-color-scheme: dark) { :root { --bg: #16181d; --fg: #e6e8eb; --muted: #9aa1ab; --card: rgba(255,255,255,.05); } }
+ * { box-sizing: border-box; }
+ body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; background: var(--bg); color: var(--fg); font: 14px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+ .card { width: min(460px, 100%); border: 1px solid var(--line); border-radius: 16px; background: var(--card); padding: 28px 24px; text-align: center; }
+ h1 { margin: 0 0 8px; font-size: 19px; }
+ .muted { color: var(--muted); font-size: 13px; margin: 0 0 18px; }
+ .code { font-family: ui-monospace, Consolas, monospace; font-size: 34px; font-weight: 700; letter-spacing: 5px; padding: 14px 18px; border-radius: 12px; border: 1px dashed var(--line); background: var(--bg); margin: 0 0 18px; user-select: all; }
+ .actions { display: flex; flex-direction: column; gap: 10px; }
+ button, a.btn { display: block; width: 100%; padding: 10px 16px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); font: inherit; font-weight: 500; cursor: pointer; text-decoration: none; }
+ button.primary, a.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+ .msg { margin-top: 12px; font-size: 12.5px; color: var(--ok); min-height: 18px; }
+ .url { margin-top: 14px; font-size: 11.5px; color: var(--muted); word-break: break-all; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>火山引擎设备授权码</h1>
+  <p class="muted">请复制下方 8 位设备码，在火山引擎授权页粘贴并确认授权；确认后返回 CPA 等待自动完成。</p>
+  <div id="code" class="code">__USER_CODE_HTML__</div>
+  <div class="actions">
+    <button id="copy-open" class="primary" type="button">复制授权码并打开火山授权页</button>
+    <button id="copy-only" type="button">仅复制授权码</button>
+  </div>
+  <div id="msg" class="msg"></div>
+  <div id="cd" class="muted" style="margin:8px 0 0"></div>
+  <div class="url"><a href="__VERIFY_URI_HTML__" target="_blank" rel="noopener">__VERIFY_URI_HTML__</a></div>
+</div>
+<script>
+(function () {
+  var code = __USER_CODE_JSON__;
+  var uri = __VERIFY_URI_JSON__;
+  var rem = __EXPIRES_SEC__;
+  function copy(s) {
+    if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(s).catch(function () {});
+    var ta = document.createElement('textarea'); ta.value = s; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); } catch (e) {} document.body.removeChild(ta);
+    return Promise.resolve();
+  }
+  document.getElementById('copy-only').addEventListener('click', function () {
+    copy(code).then(function () { document.getElementById('msg').textContent = '已复制授权码：' + code; });
+  });
+  document.getElementById('copy-open').addEventListener('click', function () {
+    copy(code).then(function () {
+      document.getElementById('msg').textContent = '已复制授权码，正在打开火山授权页…';
+      window.open(uri, '_blank', 'noopener');
+    });
+  });
+  function tick() {
+    var el = document.getElementById('cd');
+    if (rem <= 0) { el.textContent = '该设备码已过期，请返回 CPA 重新发起登录。'; return; }
+    el.textContent = '剩余有效时间：' + rem + ' 秒';
+    rem--;
+    setTimeout(tick, 1000);
+  }
+  tick();
+})();
+</script>
+</body>
+</html>
+`
+
+const deviceExpiredHTML = `<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>授权会话已过期</title></head>
+<body style="font-family:-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px">
+<div style="max-width:420px;text-align:center">
+  <h2 style="margin:0 0 8px">授权会话不存在或已过期</h2>
+  <p style="color:#6b7280;font-size:14px">请返回 CPA 面板重新发起火山引擎 SSO 登录。</p>
+</div>
 </body>
 </html>
 `

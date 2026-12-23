@@ -175,6 +175,77 @@ func registerPlugin(t *testing.T, mgr *Manager, yamlCfg string) {
 	}
 }
 
+func TestStartLoginDeviceCodeHelperPageWhenCompleteURIMissing(t *testing.T) {
+	host := newFakeHost(t)
+	now := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
+	host.httpHandler = func(req hostHTTPReq) (pluginapi.HTTPResponse, error) {
+		if strings.HasSuffix(req.URL, "/authorize/oauth/device_authorization") {
+			return pluginapi.HTTPResponse{
+				StatusCode: 200,
+				Body: []byte(`{
+					"device_code":"secret-device-code-999",
+					"user_code":"WS0K-G55S",
+					"verification_uri":"https://signin.volcengine.com/authorize/oauth/device?trace_id=abc",
+					"expires_in":300,
+					"interval":5
+				}`),
+			}, nil
+		}
+		return pluginapi.HTTPResponse{StatusCode: 404}, nil
+	}
+	mgr := NewManager(NewHostBridge(host.call))
+	mgr.nowFn = func() time.Time { return now }
+	defer func() { _, _ = mgr.HandleCall(pluginabi.MethodPluginShutdown, nil) }()
+
+	registerPlugin(t, mgr, "")
+	mReg, _ := json.Marshal(pluginapi.ManagementRegistrationRequest{ResourceBasePath: "/v0/resource/plugins/volcengine-ark-plan-cpa"})
+	_, _ = mgr.HandleCall(pluginabi.MethodManagementRegister, mReg)
+
+	raw, _ := mgr.HandleCall(pluginabi.MethodAuthLoginStart, []byte(`{"Provider":"volcengine-ark-plan"}`))
+	var startResp pluginapi.AuthLoginStartResponse
+	if env := decodeTestEnvelope(t, raw, &startResp); !env.OK {
+		t.Fatalf("StartLogin failed: %+v", env.Error)
+	}
+	wantPrefix := "/v0/resource/plugins/volcengine-ark-plan-cpa/device?state="
+	if !strings.HasPrefix(startResp.URL, wantPrefix) {
+		t.Fatalf("StartLogin URL = %q, want prefix %q", startResp.URL, wantPrefix)
+	}
+
+	// Device helper page displays user_code + verification_uri without leaking device_code.
+	devReq, _ := json.Marshal(managementCallRequest{
+		ManagementRequest: pluginapi.ManagementRequest{
+			Method: "GET",
+			Path:   "/v0/resource/plugins/volcengine-ark-plan-cpa/device",
+			Query:  url.Values{"state": {startResp.State}},
+		},
+	})
+	raw, _ = mgr.HandleCall(pluginabi.MethodManagementHandle, devReq)
+	var devResp pluginapi.ManagementResponse
+	decodeTestEnvelope(t, raw, &devResp)
+	body := string(devResp.Body)
+	if devResp.StatusCode != 200 || !strings.Contains(body, "WS0K-G55S") || !strings.Contains(body, "signin.volcengine.com/authorize/oauth/device") {
+		t.Fatalf("device page missing user_code or verification_uri: status=%d", devResp.StatusCode)
+	}
+	if strings.Contains(body, "secret-device-code-999") {
+		t.Fatal("device page must never leak device_code")
+	}
+
+	// Authenticated OAuth session endpoint returns JSON for settings-page login card.
+	sessReq, _ := json.Marshal(managementCallRequest{
+		ManagementRequest: pluginapi.ManagementRequest{
+			Method: "GET",
+			Path:   "/v0/management/volcengine-ark-plan/oauth/session",
+			Query:  url.Values{"state": {startResp.State}},
+		},
+	})
+	raw, _ = mgr.HandleCall(pluginabi.MethodManagementHandle, sessReq)
+	var sessResp pluginapi.ManagementResponse
+	decodeTestEnvelope(t, raw, &sessResp)
+	if sessResp.StatusCode != 200 || !strings.Contains(string(sessResp.Body), `"userCode":"WS0K-G55S"`) {
+		t.Fatalf("unexpected oauth session response: status=%d body=%s", sessResp.StatusCode, string(sessResp.Body))
+	}
+}
+
 func TestOAuthLoginLifecycleThrottleRefreshAndReconcilePreservation(t *testing.T) {
 	host := newFakeHost(t)
 	now := time.Date(2026, 4, 15, 10, 0, 0, 0, time.UTC)
@@ -665,7 +736,7 @@ func TestManagementSettingsAndModelsEndpoint(t *testing.T) {
 	if env := decodeTestEnvelope(t, raw, &reg); !env.OK {
 		t.Fatalf("management register failed: %+v", env.Error)
 	}
-	if len(reg.Routes) != 1 || reg.Routes[0]["Path"] != modelsRoutePath || len(reg.Resources) != 1 || reg.Resources[0]["Menu"] != pluginDisplayName {
+	if len(reg.Routes) != 2 || reg.Routes[0]["Path"] != modelsRoutePath || reg.Routes[1]["Path"] != oauthSessionPath || len(reg.Resources) != 2 || reg.Resources[0]["Menu"] != pluginDisplayName || reg.Resources[1]["Path"] != deviceResourcePath {
 		t.Fatalf("unexpected management registration: %+v", reg)
 	}
 

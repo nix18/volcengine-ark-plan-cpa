@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,6 +58,8 @@ type storedAuthRecord struct {
 type oauthLoginSession struct {
 	mu              sync.Mutex
 	deviceCode      string
+	userCode        string
+	verificationURI string
 	clientID        string
 	scope           string
 	interval        time.Duration
@@ -202,29 +205,74 @@ func (m *Manager) StartLogin(ctx context.Context, _ pluginapi.AuthLoginStartRequ
 	}
 	m.pruneExpiredLoginSessionsLocked(now)
 	m.loginSessions[state] = &oauthLoginSession{
-		deviceCode: start.DeviceCode,
-		clientID:   volc.OAuthClientID,
-		scope:      volc.OAuthScope,
-		interval:   interval,
-		expiresAt:  expiresAt,
-		nextPollAt: now,
+		deviceCode:      start.DeviceCode,
+		userCode:        start.UserCode,
+		verificationURI: start.LoginURL(),
+		clientID:        volc.OAuthClientID,
+		scope:           volc.OAuthScope,
+		interval:        interval,
+		expiresAt:       expiresAt,
+		nextPollAt:      now,
 	}
 	m.loginMu.Unlock()
 
+	loginURL := start.LoginURL()
+	if strings.TrimSpace(start.VerificationURIComplete) == "" && strings.TrimSpace(start.UserCode) != "" {
+		// Volcengine's device_authorization endpoint omits verification_uri_complete,
+		// and CPA's plugin OAuth response only forwards `url` (not `user_code`).
+		// Point `url` to our local device-code helper page so the user always sees
+		// the 8-character code with a one-click copy & open button.
+		loginURL = m.devicePageURL(state)
+	}
+
 	return pluginapi.AuthLoginStartResponse{
 		Provider:  ProviderID,
-		URL:       start.LoginURL(),
+		URL:       loginURL,
 		State:     state,
 		ExpiresAt: expiresAt,
 		Metadata: map[string]any{
-			"device_code": start.DeviceCode,
-			"user_code":   start.UserCode,
-			"client_id":   volc.OAuthClientID,
-			"scope":       volc.OAuthScope,
-			"interval":    int(interval.Seconds()),
-			"expires_at":  expiresAt.UTC().Format(time.RFC3339),
+			"device_code":      start.DeviceCode,
+			"user_code":        start.UserCode,
+			"verification_uri": start.LoginURL(),
+			"client_id":        volc.OAuthClientID,
+			"scope":            volc.OAuthScope,
+			"interval":         int(interval.Seconds()),
+			"expires_at":       expiresAt.UTC().Format(time.RFC3339),
 		},
 	}, nil
+}
+
+func (m *Manager) devicePageURL(state string) string {
+	m.mu.RLock()
+	base := strings.TrimRight(strings.TrimSpace(m.resourceBasePath), "/")
+	m.mu.RUnlock()
+	if base == "" {
+		base = "/v0/resource/plugins/" + pluginName
+	}
+	return base + deviceResourcePath + "?state=" + url.QueryEscape(state)
+}
+
+// lookupLoginDisplay returns only the public user-facing fields for an active
+// OAuth device login session (never the secret device_code).
+func (m *Manager) lookupLoginDisplay(state string) (userCode, verificationURI string, expiresAt time.Time, ok bool) {
+	state = strings.TrimSpace(state)
+	if state == "" {
+		return "", "", time.Time{}, false
+	}
+	now := m.now()
+	m.loginMu.Lock()
+	defer m.loginMu.Unlock()
+	m.pruneExpiredLoginSessionsLocked(now)
+	sess, exists := m.loginSessions[state]
+	if !exists || sess == nil {
+		return "", "", time.Time{}, false
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if now.After(sess.expiresAt) || strings.TrimSpace(sess.userCode) == "" {
+		return "", "", time.Time{}, false
+	}
+	return sess.userCode, sess.verificationURI, sess.expiresAt, true
 }
 
 // PollLogin checks the Volcengine SSO device flow with interval throttling,

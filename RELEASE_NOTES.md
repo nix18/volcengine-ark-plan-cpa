@@ -1,8 +1,5 @@
-## volcengine-ark-plan-cpa v0.1.0
+## volcengine-ark-plan-cpa v0.1.1
 
-- 首个发布版本：原生接入火山方舟 Agent Plan（个人版 & 团队版）到 CLIProxyAPI v8（`volcengine-ark-plan`）
-- 支持火山引擎 SSO OAuth2 设备码一键登录、自动检测订阅并拉取明文 `ark-...` API Key、STS 自动续期，以及与手动 API Key 共存（配置同步不删除 OAuth 凭证）
-- 原生三协议转发：OpenAI Chat Completions（`/api/plan/v3/chat/completions`）、Anthropic Messages（`/api/plan/v1/messages`）与 OpenAI Responses（`/api/plan/v3/responses`），显式拒绝按量付费路径（`/api/v3`、`/api/compatible`）防止误扣费
-- 内置 20 个官方 Agent Plan 模型及 `ark-code-latest`，支持通过 `ListAgentPlanVirtualModelID` 动态发现与 `custom-models` 合并
-- 接入 CPA 原生 `QuotaProvider`（`GetAFPUsage` / `GetSeatAFPUsage`），展示 5 小时滚动、周、月额度与重置时间
-- 内置中英文双语、主题自适应的 **Volcengine Ark Plan** 设置页
+- 修复火山引擎设备授权不返回 `verification_uri_complete` 导致 CPA 原生 OAuth 弹窗看不到 8 位设备码的问题：
+  - `StartLogin` 在上游未返回预填链接时自动跳转至插件内置的 `/device` 授权码页，大字展示 8 位设备码并提供「一键复制并打开火山授权页」按钮与倒计时
+  - 在左侧导航 **Volcengine Ark Plan** 设置页顶部新增「火山 SSO OAuth 一键登录」卡片，可在设置页原地查看/复制授权码并自动轮询登录结果
