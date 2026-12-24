@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -216,18 +215,9 @@ func (m *Manager) StartLogin(ctx context.Context, _ pluginapi.AuthLoginStartRequ
 	}
 	m.loginMu.Unlock()
 
-	loginURL := start.LoginURL()
-	if strings.TrimSpace(start.VerificationURIComplete) == "" && strings.TrimSpace(start.UserCode) != "" {
-		// Volcengine's device_authorization endpoint omits verification_uri_complete,
-		// and CPA's plugin OAuth response only forwards `url` (not `user_code`).
-		// Point `url` to our local device-code helper page so the user always sees
-		// the 8-character code with a one-click copy & open button.
-		loginURL = m.devicePageURL(state)
-	}
-
 	return pluginapi.AuthLoginStartResponse{
 		Provider:  ProviderID,
-		URL:       loginURL,
+		URL:       start.LoginURL(),
 		State:     state,
 		ExpiresAt: expiresAt,
 		Metadata: map[string]any{
@@ -240,16 +230,6 @@ func (m *Manager) StartLogin(ctx context.Context, _ pluginapi.AuthLoginStartRequ
 			"expires_at":       expiresAt.UTC().Format(time.RFC3339),
 		},
 	}, nil
-}
-
-func (m *Manager) devicePageURL(state string) string {
-	m.mu.RLock()
-	base := strings.TrimRight(strings.TrimSpace(m.resourceBasePath), "/")
-	m.mu.RUnlock()
-	if base == "" {
-		base = "/v0/resource/plugins/" + pluginName
-	}
-	return base + deviceResourcePath + "?state=" + url.QueryEscape(state)
 }
 
 // lookupLoginDisplay returns only the public user-facing fields for an active

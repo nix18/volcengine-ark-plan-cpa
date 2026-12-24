@@ -175,7 +175,7 @@ func registerPlugin(t *testing.T, mgr *Manager, yamlCfg string) {
 	}
 }
 
-func TestStartLoginDeviceCodeHelperPageWhenCompleteURIMissing(t *testing.T) {
+func TestStartLoginReturnsProviderURIAndAuthenticatedOAuthSession(t *testing.T) {
 	host := newFakeHost(t)
 	now := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
 	host.httpHandler = func(req hostHTTPReq) (pluginapi.HTTPResponse, error) {
@@ -206,12 +206,12 @@ func TestStartLoginDeviceCodeHelperPageWhenCompleteURIMissing(t *testing.T) {
 	if env := decodeTestEnvelope(t, raw, &startResp); !env.OK {
 		t.Fatalf("StartLogin failed: %+v", env.Error)
 	}
-	wantPrefix := "/v0/resource/plugins/volcengine-ark-plan-cpa/device?state="
-	if !strings.HasPrefix(startResp.URL, wantPrefix) {
-		t.Fatalf("StartLogin URL = %q, want prefix %q", startResp.URL, wantPrefix)
+	wantURL := "https://signin.volcengine.com/authorize/oauth/device?trace_id=abc"
+	if startResp.URL != wantURL {
+		t.Fatalf("StartLogin URL = %q, want %q", startResp.URL, wantURL)
 	}
 
-	// Device helper page displays user_code + verification_uri without leaking device_code.
+	// Unauthenticated /device resource route must not exist (404).
 	devReq, _ := json.Marshal(managementCallRequest{
 		ManagementRequest: pluginapi.ManagementRequest{
 			Method: "GET",
@@ -222,15 +222,11 @@ func TestStartLoginDeviceCodeHelperPageWhenCompleteURIMissing(t *testing.T) {
 	raw, _ = mgr.HandleCall(pluginabi.MethodManagementHandle, devReq)
 	var devResp pluginapi.ManagementResponse
 	decodeTestEnvelope(t, raw, &devResp)
-	body := string(devResp.Body)
-	if devResp.StatusCode != 200 || !strings.Contains(body, "WS0K-G55S") || !strings.Contains(body, "signin.volcengine.com/authorize/oauth/device") {
-		t.Fatalf("device page missing user_code or verification_uri: status=%d", devResp.StatusCode)
-	}
-	if strings.Contains(body, "secret-device-code-999") {
-		t.Fatal("device page must never leak device_code")
+	if devResp.StatusCode != 404 {
+		t.Fatalf("expected 404 for removed /device resource route, got %d", devResp.StatusCode)
 	}
 
-	// Authenticated OAuth session endpoint returns JSON for settings-page login card.
+	// Authenticated management route returns userCode + verificationUri without leaking device_code.
 	sessReq, _ := json.Marshal(managementCallRequest{
 		ManagementRequest: pluginapi.ManagementRequest{
 			Method: "GET",
@@ -241,7 +237,7 @@ func TestStartLoginDeviceCodeHelperPageWhenCompleteURIMissing(t *testing.T) {
 	raw, _ = mgr.HandleCall(pluginabi.MethodManagementHandle, sessReq)
 	var sessResp pluginapi.ManagementResponse
 	decodeTestEnvelope(t, raw, &sessResp)
-	if sessResp.StatusCode != 200 || !strings.Contains(string(sessResp.Body), `"userCode":"WS0K-G55S"`) {
+	if sessResp.StatusCode != 200 || !strings.Contains(string(sessResp.Body), `"userCode":"WS0K-G55S"`) || strings.Contains(string(sessResp.Body), "secret-device-code-999") {
 		t.Fatalf("unexpected oauth session response: status=%d body=%s", sessResp.StatusCode, string(sessResp.Body))
 	}
 }
@@ -736,7 +732,7 @@ func TestManagementSettingsAndModelsEndpoint(t *testing.T) {
 	if env := decodeTestEnvelope(t, raw, &reg); !env.OK {
 		t.Fatalf("management register failed: %+v", env.Error)
 	}
-	if len(reg.Routes) != 2 || reg.Routes[0]["Path"] != modelsRoutePath || reg.Routes[1]["Path"] != oauthSessionPath || len(reg.Resources) != 2 || reg.Resources[0]["Menu"] != pluginDisplayName || reg.Resources[1]["Path"] != deviceResourcePath {
+	if len(reg.Routes) != 2 || reg.Routes[0]["Path"] != modelsRoutePath || reg.Routes[1]["Path"] != oauthSessionPath || len(reg.Resources) != 1 || reg.Resources[0]["Menu"] != pluginDisplayName || reg.Resources[0]["Path"] != settingsResourcePath {
 		t.Fatalf("unexpected management registration: %+v", reg)
 	}
 

@@ -1,4 +1,5 @@
-## volcengine-ark-plan-cpa v0.1.2
+## volcengine-ark-plan-cpa v0.1.3
 
-- OpenAI Chat 与 Responses 请求在客户端未传入 `prompt_cache_key` 且存在会话标识（`X-Session-Affinity` / `X-Claude-Code-Session-Id` / `X-Session-Id` / `Session-Id` 或 CPA `canonical_session_id`）时，自动补填 SHA-256 哈希后的不透明 `prompt_cache_key` 以提升隐式上下文缓存路由亲和
-- 严格保留客户端已传入的非空 `prompt_cache_key`；Anthropic Messages 请求保持不注入该字段
+- 安全修复（#1）：移除未鉴权的 `/v0/resource/plugins/.../device` 动态页面路由，`/v0/resource/plugins/...` 仅保留纯静态 `/settings` 页面
+- `StartLogin` 直接返回火山引擎原始 `verification_uri` / `verification_uri_complete`，不再改写到未鉴权资源路径
+- 设备授权码查询仅保留在受 CPA 管理密钥鉴权保护的 `/v0/management/volcengine-ark-plan/oauth/session` 接口，并通过 **Volcengine Ark Plan** 设置页内的「火山 SSO OAuth 一键登录」卡片展示与复制

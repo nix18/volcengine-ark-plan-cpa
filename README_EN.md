@@ -10,7 +10,7 @@ Exposes Volcengine Ark Agent Plan (Personal and Team/Enterprise) subscriptions u
 
 - **Single provider, three native APIs**: Forwards OpenAI Chat Completions (`/api/plan/v3/chat/completions`), Anthropic Messages (`/api/plan/v1/messages`, sending both `x-api-key` and `Authorization: Bearer`), and OpenAI Responses (`/api/plan/v3/responses`).
 - **Postpaid billing protection**: Strictly resolves inference traffic to `/api/plan` (or explicitly configured `/api/coding`) and rejects standard pay-as-you-go endpoints (`/api/v3`, `/api/compatible`) at config validation time to prevent accidental postpaid charges.
-- **Volcengine SSO OAuth2 Device Login**: Sign in directly from CPA's credential login panel (`volcengine-ark-plan`). Automatically exchanges STS tokens, detects Personal/Team subscriptions, retrieves the plaintext Agent Plan API key, and refreshes STS tokens automatically.
+- **Volcengine SSO OAuth2 Device Login**: Open the **Volcengine Ark Plan** settings page (authenticated via the CPA Management key) and click **Start Volcengine SSO Login** to obtain the 8-character device code, authorize in Volcengine, and automatically provision STS tokens, Personal/Team subscription metadata, and the plaintext Agent Plan API key with background STS refresh.
 - **Coexisting OAuth & manual keys**: Works keyless in OAuth-only mode or alongside manual `ark-...` keys (with optional read-only IAM `access-key` / `secret-key` for quota and dynamic catalog). Config reconciliation only manages `volcengine-ark-plan-key-*` records and never alters or deletes OAuth credentials.
 - **Dynamic & built-in model catalog**: Ships with the curated official Agent Plan model catalog plus `ark-code-latest`. When control-plane credentials (OAuth STS or AK/SK) are present, refreshes via `ListAgentPlanVirtualModelID`, merges `custom-models`, and falls back cleanly on errors.
 - **Native AFP quota reporting**: Implements CPA's `QuotaProvider` via `GetAFPUsage` (Personal) and `GetSeatAFPUsage` (Team), mapping 5-hour (`rolling`), weekly (`weekly`), and monthly (`monthly`) windows and reset times.
@@ -29,7 +29,7 @@ Exposes Volcengine Ark Agent Plan (Personal and Team/Enterprise) subscriptions u
 1. Download `volcengine-ark-plan-cpa_<version>_<os>_<arch>.zip` and `checksums.txt` from [Releases](https://github.com/nix18/volcengine-ark-plan-cpa/releases).
 2. Verify the SHA-256 checksum and copy the shared library (`.dll`, `.so`, or `.dylib`) into CPA's `plugins/<os>/<arch>/` directory.
 3. Start or restart CPA and enable `volcengine-ark-plan-cpa` under plugin management.
-4. **Recommended**: Select `volcengine-ark-plan` in CPA's credential login panel to complete Volcengine SSO login; or open **Plugin Pages -> Volcengine Ark Plan** to add manual API keys.
+4. **Recommended**: Open **Plugin Pages -> Volcengine Ark Plan** and click **Start Volcengine SSO Login** to get the 8-character device code and authorize in Volcengine; or add manual `ark-...` API keys on the same page.
 
 ### Build from Source
 
