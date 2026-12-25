@@ -834,6 +834,45 @@ func TestExecutePromptCacheKeyAutoFillAndPreserveClientValue(t *testing.T) {
 	}
 }
 
+func TestPayloadPriorityAndThinkingMetadata(t *testing.T) {
+	host := newFakeHost(t)
+	var sentBody string
+	host.httpHandler = func(req hostHTTPReq) (pluginapi.HTTPResponse, error) {
+		sentBody = string(req.Body)
+		return pluginapi.HTTPResponse{
+			StatusCode: 200,
+			Body:       []byte(`{"id":"ok","model":"doubao-seed-2.1-pro","choices":[]}`),
+		}, nil
+	}
+	mgr := NewManager(NewHostBridge(host.call))
+	defer func() { _, _ = mgr.HandleCall(pluginabi.MethodPluginShutdown, nil) }()
+	registerPlugin(t, mgr, "api-keys:\n  - ark-think-test-key-1234\n")
+
+	mRaw := mustInvoke(t, mgr, pluginabi.MethodModelStatic, nil)
+	var mResp pluginapi.ModelResponse
+	decodeTestEnvelope(t, mRaw, &mResp)
+	if len(mResp.Models) == 0 || mResp.Models[0].Thinking == nil || !mResp.Models[0].Thinking.ZeroAllowed || len(mResp.Models[0].Thinking.Levels) == 0 {
+		t.Fatalf("expected ThinkingSupport on published models, got %+v", mResp.Models)
+	}
+
+	req, _ := json.Marshal(executorRequest{
+		ExecutorRequest: pluginapi.ExecutorRequest{
+			Model:           "ark-plan/doubao-seed-2.1-pro",
+			SourceFormat:    "openai",
+			Payload:         []byte(`{"model":"ark-plan/doubao-seed-2.1-pro","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`),
+			OriginalRequest: []byte(`{"model":"ark-plan/doubao-seed-2.1-pro(high)","messages":[{"role":"user","content":"hi"}]}`),
+			AuthProvider:    ProviderID,
+			AuthAttributes:  map[string]string{"api_key": "ark-think-test-key-1234"},
+		},
+	})
+	if env := decodeTestEnvelope(t, mustInvoke(t, mgr, pluginabi.MethodExecutorExecute, req), nil); !env.OK {
+		t.Fatalf("execute failed: %+v", env.Error)
+	}
+	if !strings.Contains(sentBody, `"reasoning_effort":"high"`) {
+		t.Fatalf("expected Payload reasoning_effort to be forwarded, got %s", sentBody)
+	}
+}
+
 func mustInvoke(t *testing.T, mgr *Manager, method string, req []byte) []byte {
 	t.Helper()
 	out, err := mgr.HandleCall(method, req)

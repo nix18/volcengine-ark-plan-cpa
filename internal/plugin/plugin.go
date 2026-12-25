@@ -23,7 +23,7 @@ const (
 	pluginName        = "volcengine-ark-plan-cpa"
 	pluginDisplayName = "Volcengine Ark Plan"
 	pluginAuthor      = "nix18"
-	pluginVersion     = "0.1.3"
+	pluginVersion     = "0.1.4"
 	githubRepoURL     = "https://github.com/nix18/volcengine-ark-plan-cpa"
 	pluginLogo        = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI1MTIiIGhlaWdodD0iNTEyIiB2aWV3Qm94PSIwIDAgNTEyIDUxMiIgZmlsbD0ibm9uZSI+PHJlY3Qgd2lkdGg9IjUxMiIgaGVpZ2h0PSI1MTIiIHJ4PSI5NiIgZmlsbD0iIzE2NjRGRiIvPjxwYXRoIGQ9Ik0yNTYgOTZMNDA4IDM4NEgzNDBMMjU2IDIyMEwxNzIgMzg0SDEwNEwyNTYgOTZaIiBmaWxsPSJ3aGl0ZSIvPjxwYXRoIGQ9Ik0yNTYgMjc2TDMwNCAzODRIMjA4TDI1NiAyNzZaIiBmaWxsPSIjOTRCRkZGIi8+PC9zdmc+"
 )
@@ -368,10 +368,21 @@ func (m *Manager) handleModels(forAuth bool, request []byte) ([]byte, error) {
 				MaxCompletionTokens:       rec.OutputLimit,
 				SupportedInputModalities:  rec.InputModes,
 				SupportedOutputModalities: rec.OutputModes,
+				Thinking:                  defaultArkThinking(),
 			})
 		}
 	}
 	return okEnvelope(pluginapi.ModelResponse{Provider: ProviderID, Models: models}), nil
+}
+
+func defaultArkThinking() *pluginapi.ThinkingSupport {
+	return &pluginapi.ThinkingSupport{
+		Min:            1024,
+		Max:            131072,
+		ZeroAllowed:    true,
+		DynamicAllowed: true,
+		Levels:         []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"},
+	}
 }
 
 func (m *Manager) ensureCatalogSeeded() {
