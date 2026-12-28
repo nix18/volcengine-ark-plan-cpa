@@ -1,4 +1,4 @@
-## volcengine-ark-plan-cpa v0.1.6
+## volcengine-ark-plan-cpa v0.1.7
 
-- 新增可配置的 OAuth 后台定时自动保活机制（`oauth.keepalive-interval`，默认 `12h`，最小 `1m`，设为 `0` 关闭），并在设置页 OAuth 卡片中提供直接配置项
-- 后台保活复用按凭据粒度的互斥锁串行刷新 STS 与轮换后的 `refresh_token`，自动通过 `AuthSave` 落盘；若命中终态过期则自动切换为 `oauth_expired` 保活态以保留 `ark-...` 模型调用可用并停止无效轮询
+- 重构插件设置页视觉与交互（参考飞书 × 豆包字节云控制台设计体系，零外部依赖、完整支持深浅色主题与中英文跟随）
+- 新增顶部状态概览磁贴、分步式火山 SSO OAuth 登录卡片与 `6h / 12h / 24h / 关闭` 自动保活快捷预设、结构化手动 Key + AK/SK 卡片、Toggle Switch 开关、协议开关卡片、Tag Chip 模型白名单与自定义模型区，并将上游地址、区域与超时限制收纳至可折叠高级设置面板
