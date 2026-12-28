@@ -24,12 +24,19 @@ Exposes Volcengine Ark Agent Plan (Personal and Team/Enterprise) subscriptions u
 
 ## Install
 
-### From Releases
+### From CPA Plugin Store (Recommended)
+
+This plugin is available in the official [CLIProxyAPI-Plugins-Store](https://github.com/router-for-me/CLIProxyAPI-Plugins-Store):
+
+1. In the CPA panel, open **Plugins -> Plugin Store**, find `volcengine-ark-plan-cpa`, and click **Install** and enable it.
+2. Open **Plugin Pages -> Volcengine Ark Plan** in the sidebar, click **Start Volcengine SSO Login** to get the 8-character device code and authorize in Volcengine; or add manual `ark-...` API keys on the same page.
+
+### Manual Install from Releases
 
 1. Download `volcengine-ark-plan-cpa_<version>_<os>_<arch>.zip` and `checksums.txt` from [Releases](https://github.com/nix18/volcengine-ark-plan-cpa/releases).
 2. Verify the SHA-256 checksum and copy the shared library (`.dll`, `.so`, or `.dylib`) into CPA's `plugins/<os>/<arch>/` directory.
 3. Start or restart CPA and enable `volcengine-ark-plan-cpa` under plugin management.
-4. **Recommended**: Open **Plugin Pages -> Volcengine Ark Plan** and click **Start Volcengine SSO Login** to get the 8-character device code and authorize in Volcengine; or add manual `ark-...` API keys on the same page.
+4. Open **Plugin Pages -> Volcengine Ark Plan** and sign in with Volcengine SSO or add manual `ark-...` API keys.
 
 ### Build from Source
 
@@ -127,7 +134,7 @@ plugins:
 
 ## Quotas & Accounts
 
-- **OAuth accounts**: Automatically detects Personal (`ListSubscribeTrade` / `GetPersonalPlan`) or Team (`GetSeatInfo`) plans, fetches the plaintext `ark-...` key, and refreshes STS credentials automatically (including on-demand refresh during quota queries when near expiry).
+- **OAuth accounts**: Automatically detects Personal (`ListSubscribeTrade` / `GetPersonalPlan`) or Team (`GetSeatInfo`) plans, fetches the plaintext `ark-...` key, and refreshes short-lived STS credentials automatically. Note that Volcengine Console Login OAuth `refresh_token` sessions are capped by Volcengine's session policy (typically 12–24 hours, configurable up to 48 hours in console security settings) and require re-login upon expiry. For unattended long-running deployments, use manual `ark-...` API keys with optional read-only IAM `access-key` / `secret-key`.
 - **Manual API keys**: Inference works with just `ark-...`; quota lookup requires either OAuth login or read-only `access-key` / `secret-key` on the key entry.
 - **Quota windows**: Maps `AFPFiveHour` (`rolling`), `AFPWeekly` (`weekly`), and `AFPMonthly` (`monthly`), omitting media/harness-only `AFPDaily`.
 

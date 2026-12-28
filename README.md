@@ -24,12 +24,19 @@ CLIProxyAPI（CPA）的火山方舟 Agent Plan 原生插件，支持 CPA 面板�
 
 ## 安装
 
-### 从 Release 安装
+### 从 CPA 插件商店安装（推荐）
+
+插件已上架官方 [CLIProxyAPI-Plugins-Store](https://github.com/router-for-me/CLIProxyAPI-Plugins-Store)：
+
+1. 在 CPA 面板打开 **插件管理 → 插件商店**，搜索 `volcengine-ark-plan-cpa` 并直接点击安装、启用。
+2. 打开左侧导航 **插件页面 → Volcengine Ark Plan**，点击「开始火山 SSO 登录」获取 8 位设备码并在火山引擎页面确认授权；也可在同一页面手动添加 `ark-...` API Key 并保存。
+
+### 从 Release 手动安装
 
 1. 在 [Releases](https://github.com/nix18/volcengine-ark-plan-cpa/releases) 下载对应平台的 `volcengine-ark-plan-cpa_<version>_<os>_<arch>.zip` 与 `checksums.txt`。
 2. 校验 SHA-256 后，将压缩包内的动态库（`.dll` / `.so` / `.dylib`）复制到 CPA 的 `plugins/<os>/<arch>/` 目录。
 3. 启动或重启 CPA，在插件管理中启用 `volcengine-ark-plan-cpa`。
-4. **推荐方式**：打开左侧导航 **插件页面 → Volcengine Ark Plan**，点击「开始火山 SSO 登录」获取 8 位设备码并在火山引擎页面确认授权；也可在同一页面手动添加 `ark-...` API Key 并保存。
+4. 打开左侧导航 **插件页面 → Volcengine Ark Plan**，通过火山 SSO 登录或手动添加 `ark-...` API Key 即可使用。
 
 ### 源码编译
 
@@ -127,7 +134,7 @@ plugins:
 
 ## 额度与账号说明
 
-- **OAuth 凭证**：登录时自动检测个人版（`ListSubscribeTrade` / `GetPersonalPlan`）或团队版（`GetSeatInfo`），自动拉取明文 `ark-...` Key 并每 15 分钟自动续期 STS；查询配额时若 STS 临近过期会自动静默刷新。
+- **OAuth 凭证**：登录时自动检测个人版（`ListSubscribeTrade` / `GetPersonalPlan`）或团队版（`GetSeatInfo`），自动拉取明文 `ark-...` Key 并定时续期短期 STS；查询配额时若 STS 临近过期会自动静默刷新。注意火山引擎 Console Login OAuth 的 `refresh_token` 受平台会话时长策略限制（通常 12–24 小时，控制台安全设置最高 48 小时），到期后需重新授权；如需长期免重新登录，推荐改用下方手动 `ark-...` API Key + 只读 IAM AK/SK 模式。
 - **手动 Key 额度**：若仅配置 `ark-...` Key 而未提供 `access-key` / `secret-key`，请求转发正常可用，但额度查询会提示需要通过 OAuth 登录或补充只读 AK/SK。
 - **窗口映射**：仅上报文本编程相关的 `AFPFiveHour`（`rolling`）、`AFPWeekly`（`weekly`）、`AFPMonthly`（`monthly`），跳过仅用于多模态/Harness 的 `AFPDaily`。
 
