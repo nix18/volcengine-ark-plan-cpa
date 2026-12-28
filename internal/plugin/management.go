@@ -401,13 +401,15 @@ const settingsPageHTML = `<!doctype html>
  }
  .keepalive-bar {
   margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--hairline);
-  display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 16px;
  }
- .presets { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+ .ctrl-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+ .ctrl-row > input { flex: 1 1 200px; min-width: 160px; width: auto; }
+ .presets { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; flex: 0 0 auto; }
  button.preset {
-  height: 30px; padding: 0 11px; border-radius: 999px;
+  height: 34px; padding: 0 12px; border-radius: 999px;
   border: 1px solid var(--hairline-strong); background: var(--surface-soft); color: var(--ink-body);
-  font: inherit; font-size: 12px; font-weight: 500; cursor: pointer;
+  font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; line-height: 1;
+  display: inline-flex; align-items: center; justify-content: center;
   transition: all .15s;
  }
  button.preset:hover { border-color: var(--blue); color: var(--blue); background: var(--blue-tint); }
@@ -415,8 +417,8 @@ const settingsPageHTML = `<!doctype html>
 
  /* Inputs & Buttons */
  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px 16px; }
- label.f { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--ink-mute); }
- label.f > span.t { display: flex; align-items: center; gap: 6px; color: var(--ink); font-size: 13px; font-weight: 500; }
+ label.f, .f { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--ink-mute); }
+ label.f > span.t, .f > span.t { display: flex; align-items: center; gap: 6px; color: var(--ink); font-size: 13px; font-weight: 500; }
  input[type=text], input[type=password] {
   width: 100%; height: 36px; padding: 0 12px;
   border: 1px solid var(--hairline-strong); border-radius: 8px;
@@ -704,16 +706,18 @@ const settingsPageHTML = `<!doctype html>
       <div id="oauth-hint" class="muted mono" style="margin-top:10px;word-break:break-all"></div>
     </div>
     <div class="keepalive-bar">
-      <label class="f" style="flex:1 1 220px;min-width:200px">
+      <div class="f">
         <span class="t">定时自动保活间隔 <span class="code-tag">oauth.keepalive-interval</span></span>
-        <input type="text" id="oauth-keepalive" data-key="oauth" placeholder="12h">
+        <div class="ctrl-row">
+          <input type="text" id="oauth-keepalive" data-key="oauth" placeholder="12h">
+          <div class="presets" id="ka-presets">
+            <button type="button" class="preset" data-ka="6h">6h</button>
+            <button type="button" class="preset" data-ka="12h">12h · 默认</button>
+            <button type="button" class="preset" data-ka="24h">24h</button>
+            <button type="button" class="preset" data-ka="0">关闭</button>
+          </div>
+        </div>
         <span>默认 12h，最小 1m，填 0 关闭后台保活</span>
-      </label>
-      <div class="presets" id="ka-presets">
-        <button type="button" class="preset" data-ka="6h">6h</button>
-        <button type="button" class="preset" data-ka="12h">12h（默认）</button>
-        <button type="button" class="preset" data-ka="24h">24h</button>
-        <button type="button" class="preset" data-ka="0">关闭</button>
       </div>
     </div>
   </section>
@@ -790,9 +794,13 @@ const settingsPageHTML = `<!doctype html>
       </label>
     </div>
 
-    <div class="prefix-box">
-      <label class="f"><span class="t">模型前缀 <span class="code-tag">model-prefix.value</span></span><input type="text" id="prefix-value" data-key="model-prefix" placeholder="ark-plan"><span>对外模型名格式：前缀/模型；留空默认 ark-plan</span></label>
-      <div class="preview-pill"><span class="muted" style="font-family:var(--font-ui)">预览</span><span id="prefix-preview">ark-plan/ark-code-latest</span></div>
+    <div class="f" style="margin-bottom:12px">
+      <span class="t">模型前缀 <span class="code-tag">model-prefix.value</span></span>
+      <div class="ctrl-row">
+        <input type="text" id="prefix-value" data-key="model-prefix" placeholder="ark-plan">
+        <div class="preview-pill"><span class="muted" style="font-family:var(--font-ui)">预览</span><span id="prefix-preview">ark-plan/ark-code-latest</span></div>
+      </div>
+      <span>对外模型名格式：前缀/模型；留空默认 ark-plan</span>
     </div>
 
     <div class="toggle-list">
@@ -949,7 +957,7 @@ const settingsPageHTML = `<!doctype html>
     '复制并前往火山授权': 'Copy & Open Volcengine Auth',
     '定时自动保活间隔': 'Keep-Alive Interval',
     '默认 12h，最小 1m，填 0 关闭后台保活': 'Default 12h, min 1m, 0 to disable background keep-alive',
-    '12h（默认）': '12h (Default)',
+    '12h · 默认': '12h · Default',
     '关闭': 'Off',
     '正在发起授权…': 'Starting login…',
     '已复制授权码': 'Code copied',
