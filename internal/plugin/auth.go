@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -611,6 +612,161 @@ func (m *Manager) keepAliveExpiredOAuth(rec storedAuthRecord, meta map[string]an
 	rec.STSExpiresAt = ""
 	rec.OAuthExpired = true
 	return buildOAuthRefreshResponse(rec, meta, time.Time{})
+}
+
+// runOAuthKeepAliveOnce proactively refreshes all active, non-expired OAuth
+// credentials and persists rotated refresh tokens + STS back to CPA storage.
+func (m *Manager) runOAuthKeepAliveOnce(ctx context.Context) {
+	if m.bridge == nil {
+		return
+	}
+	m.mu.RLock()
+	cfg := m.cfg
+	m.mu.RUnlock()
+
+	listCtx, cancelList := context.WithTimeout(ctx, registerRefreshTimeout)
+	entries, err := m.bridge.AuthList(listCtx)
+	cancelList()
+	if err != nil {
+		_ = m.bridge.Log("warn", fmt.Sprintf("volcengine-ark-plan oauth keepalive list failed: %v", err), nil)
+		return
+	}
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return
+		}
+		if !entryIsOurs(entry) || entry.RuntimeOnly || strings.TrimSpace(entry.AuthIndex) == "" {
+			continue
+		}
+		getCtx, cancelGet := context.WithTimeout(ctx, registerRefreshTimeout)
+		fetched, gErr := m.bridge.AuthGet(getCtx, entry.AuthIndex)
+		cancelGet()
+		if gErr != nil || !isOAuthRawJSON(fetched.JSON) {
+			continue
+		}
+		var rec storedAuthRecord
+		if json.Unmarshal(fetched.JSON, &rec) != nil {
+			continue
+		}
+		if (rec.Disabled != nil && *rec.Disabled) || rec.OAuthExpired {
+			continue
+		}
+		m.keepAliveOAuthEntry(ctx, cfg, entry, fetched, rec)
+	}
+}
+
+func (m *Manager) keepAliveOAuthEntry(ctx context.Context, cfg config.Config, entry pluginapi.HostAuthFileEntry, fetched pluginapi.HostAuthGetResponse, rec storedAuthRecord) {
+	authKey := firstNonEmptyStr(rec.ID, entry.ID)
+	if authKey == "" {
+		return
+	}
+	unlock := m.lockSTSRefresh(authKey)
+	defer unlock()
+
+	now := m.now()
+	diskRT := strings.TrimSpace(rec.RefreshToken)
+	diskExp, _ := time.Parse(time.RFC3339, strings.TrimSpace(rec.STSExpiresAt))
+	cached, hasCached := m.getCachedSTS(authKey)
+
+	refreshToken := diskRT
+	if hasCached && cached.refreshToken != "" && !diskExp.After(cached.expiresAt) {
+		refreshToken = cached.refreshToken
+	}
+	if refreshToken == "" {
+		return
+	}
+
+	name := firstNonEmptyStr(fetched.Name, entry.Name, authKey+".json")
+	if !strings.HasSuffix(name, ".json") || filepath.Base(name) != name {
+		name = authKey + ".json"
+	}
+	region := firstNonEmptyStr(rec.Region, cfg.Region, config.DefaultRegion)
+	clientID := firstNonEmptyStr(rec.ClientID, volc.OAuthClientID)
+
+	timeout := cfg.RequestTimeout
+	if timeout <= 0 || timeout > 30*time.Second {
+		timeout = 30 * time.Second
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	client := m.volcClient(cfg, region)
+	tok, err := client.RefreshDeviceToken(reqCtx, clientID, refreshToken)
+	if err != nil && volc.IsOAuthTerminalError(err) && diskRT != "" && diskRT != refreshToken {
+		tok, err = client.RefreshDeviceToken(reqCtx, clientID, diskRT)
+	}
+	if err != nil {
+		if volc.IsOAuthTerminalError(err) {
+			m.deleteCachedSTS(authKey)
+			if strings.TrimSpace(rec.APIKey) != "" {
+				rec.RefreshToken = ""
+				rec.STSAK = ""
+				rec.STSSK = ""
+				rec.STSToken = ""
+				rec.STSExpiresAt = ""
+				rec.OAuthExpired = true
+				if raw, mErr := json.Marshal(rec); mErr == nil {
+					saveCtx, cancelSave := context.WithTimeout(ctx, registerRefreshTimeout)
+					_ = m.bridge.AuthSave(saveCtx, pluginapi.HostAuthSaveRequest{Name: name, JSON: raw})
+					cancelSave()
+				}
+				_ = m.bridge.Log("warn", "Volcengine OAuth keepalive detected expired session; keeping ark-... inference active until re-login", nil)
+			}
+			return
+		}
+		_ = m.bridge.Log("warn", fmt.Sprintf("Volcengine OAuth keepalive refresh failed transiently: %s", errclass.Redact(err.Error())), nil)
+		return
+	}
+
+	expiresAt := now.Add(time.Duration(tok.ExpiresIn) * time.Second)
+	stsCreds := volc.Credentials{
+		AccessKeyID:     tok.AccessKeyID,
+		SecretAccessKey: tok.SecretAccessKey,
+		SessionToken:    tok.SessionToken,
+	}
+	if rec.Type == "" {
+		rec.Type = ProviderID
+	}
+	if rec.ID == "" {
+		rec.ID = authKey
+	}
+	rec.AuthMode = authModeOAuth
+	rec.ClientID = clientID
+	rec.Region = region
+	rec.RefreshToken = tok.RefreshToken
+	rec.STSAK = tok.AccessKeyID
+	rec.STSSK = tok.SecretAccessKey
+	rec.STSToken = tok.SessionToken
+	rec.STSExpiresAt = expiresAt.UTC().Format(time.RFC3339)
+	rec.OAuthExpired = false
+	if tok.AccountID != "" {
+		rec.AccountID = tok.AccountID
+	}
+	if tok.TRN != "" {
+		rec.TRN = tok.TRN
+	}
+
+	m.putCachedSTS(authKey, cachedSTS{
+		creds:        stsCreds,
+		refreshToken: tok.RefreshToken,
+		expiresAt:    expiresAt,
+	})
+	m.mu.Lock()
+	m.cpHint = &controlPlaneHint{creds: stsCreds, edition: rec.Edition, tier: rec.Tier}
+	m.mu.Unlock()
+
+	raw, mErr := json.Marshal(rec)
+	if mErr != nil {
+		return
+	}
+	saveCtx, cancelSave := context.WithTimeout(ctx, registerRefreshTimeout)
+	sErr := m.bridge.AuthSave(saveCtx, pluginapi.HostAuthSaveRequest{Name: name, JSON: raw})
+	cancelSave()
+	if sErr != nil {
+		_ = m.bridge.Log("warn", fmt.Sprintf("Volcengine OAuth keepalive save failed: %v", sErr), nil)
+		return
+	}
+	_ = m.bridge.Log("info", "Volcengine OAuth keepalive refreshed STS credentials", nil)
 }
 
 func buildOAuthRefreshResponse(rec storedAuthRecord, meta map[string]any, nextRefresh time.Time) (pluginapi.AuthRefreshResponse, error) {

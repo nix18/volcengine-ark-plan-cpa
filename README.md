@@ -98,6 +98,10 @@ plugins:
         refresh-interval: "15m"
         stale-while-unavailable: true
 
+      oauth:
+        # 后台定时自动保活刷新间隔，默认 12h，最小 1m，设为 "0" 关闭
+        keepalive-interval: "12h"
+
       protocols:
         chat-completions: true
         messages: true
@@ -125,6 +129,7 @@ plugins:
 | `model-prefix.apply-to-response` | `true` | 将响应中回显的裸模型 ID 还原为带前缀名；`ark-code-latest` 实际路由到的底层模型保持原样 |
 | `catalog.refresh-interval` | `15m` | 动态模型目录刷新间隔，最小 `1m` |
 | `catalog.stale-while-unavailable` | `true` | 动态目录刷新失败时保留上次成功结果，冷启动失败自动降级内置目录 |
+| `oauth.keepalive-interval` | `12h` | OAuth 凭据后台定时保活刷新间隔，最小 `1m`，设为 `0` 关闭 |
 | `protocols.*` | `true` | 分别开关 `chat-completions` / `messages` / `responses` |
 | `request-timeout` | `5m` | 非流式请求及流式建连超时 |
 | `stream-idle-timeout` | `5m` | 流式数据块最大静音间隔 |

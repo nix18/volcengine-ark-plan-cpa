@@ -296,6 +296,9 @@ const settingsPageHTML = `<!doctype html>
       </div>
       <div id="oauth-hint" class="muted" style="margin-top:8px"></div>
     </div>
+    <div class="grid" style="margin-top:12px">
+      <label class="f"><span class="t">oauth.keepalive-interval</span><input type="text" id="oauth-keepalive" data-key="oauth" placeholder="12h"><span>后台定时自动保活刷新间隔，默认 12h，最小 1m，填 0 关闭</span></label>
+    </div>
   </section>
 
   <section>
@@ -439,6 +442,8 @@ const settingsPageHTML = `<!doctype html>
     '等待在火山引擎页面确认授权…': 'Waiting for authorization on Volcengine…',
     '登录成功，凭证已自动保存。': 'Login succeeded. Credential saved.',
     '授权失败：{detail}': 'Login failed: {detail}',
+    '后台定时自动保活刷新间隔，默认 12h，最小 1m，填 0 关闭': 'Background OAuth keep-alive refresh interval; default 12h, min 1m, 0 to disable',
+    'oauth.keepalive-interval 需为 0（关闭）或至少 1m 的时长，例如 12h、30m': 'oauth.keepalive-interval must be 0 (disabled) or at least 1m, e.g. 12h or 30m',
     '手动 API Key（可选，与 OAuth 凭证共存）': 'Manual API Keys (optional; coexists with OAuth credentials)',
     '＋ 添加 Key': '+ Add key',
     '填写方舟 Agent Plan API Key（ark-...）。如需在手动 Key 模式下查询配额或拉取动态模型目录，可同时填写只读 IAM Access Key / Secret Key。': 'Enter an Ark Agent Plan API key (ark-...). Optionally add read-only IAM Access Key / Secret Key for quota lookup and dynamic model discovery.',
@@ -640,6 +645,8 @@ const settingsPageHTML = `<!doctype html>
     var cat = cfg['catalog'] && typeof cfg['catalog'] === 'object' ? cfg['catalog'] : {};
     $('refresh-interval').value = str(cat['refresh-interval']);
     $('stale').checked = cat['stale-while-unavailable'] !== false;
+    var oa = cfg['oauth'] && typeof cfg['oauth'] === 'object' ? cfg['oauth'] : {};
+    $('oauth-keepalive').value = str(oa['keepalive-interval']);
     var mp = cfg['model-prefix'] && typeof cfg['model-prefix'] === 'object' ? cfg['model-prefix'] : {};
     $('prefix-value').value = str(mp.value);
     $('prefix-enabled').checked = mp.enabled !== false;
@@ -887,6 +894,14 @@ const settingsPageHTML = `<!doctype html>
       if (ri) cat['refresh-interval'] = ri;
       if (!stale) cat['stale-while-unavailable'] = false;
       patch['catalog'] = Object.keys(cat).length ? cat : null;
+    }
+    if (d['oauth']) {
+      var ka = $('oauth-keepalive').value.trim();
+      var kaLow = ka.toLowerCase();
+      if (ka && kaLow !== '0' && kaLow !== '0s' && kaLow !== '0m' && kaLow !== '0h' && kaLow !== 'off' && kaLow !== 'false') {
+        if (!(parseDur(ka) >= 60000)) errs.push(t('oauth.keepalive-interval 需为 0（关闭）或至少 1m 的时长，例如 12h、30m'));
+      }
+      patch['oauth'] = ka ? { 'keepalive-interval': ka } : null;
     }
     if (d['model-prefix']) {
       var pv = $('prefix-value').value.trim(), pe = $('prefix-enabled').checked;

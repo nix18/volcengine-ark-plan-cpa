@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -1141,6 +1142,106 @@ func TestOAuthExpiryKeepAliveAndTransientRetry(t *testing.T) {
 	qEnv := decodeTestEnvelope(t, mustInvoke(t, mgr, pluginabi.MethodQuotaFetch, qReq), nil)
 	if qEnv.OK || qEnv.Error == nil || !strings.Contains(qEnv.Error.Message, "remains active") {
 		t.Fatalf("expected actionable OAuth expired quota error, got %+v", qEnv)
+	}
+}
+
+func TestOAuthPeriodicKeepAlivePersistsRotatedTokenAndHandlesExpiry(t *testing.T) {
+	host := newFakeHost(t)
+	now := time.Date(2026, 4, 15, 10, 0, 0, 0, time.UTC)
+	phase := 1
+	tokenCalls := 0
+
+	host.httpHandler = func(req hostHTTPReq) (pluginapi.HTTPResponse, error) {
+		if strings.HasSuffix(req.URL, "/authorize/oauth/token") {
+			tokenCalls++
+			if phase == 1 {
+				return pluginapi.HTTPResponse{
+					StatusCode: 200,
+					Body: []byte(`{
+						"access_token":"{\"access_key_id\":\"AKTP-ka-2\",\"secret_access_key\":\"sk-ka-2\",\"session_token\":\"tok-ka-2\"}",
+						"refresh_token":"rt-ka-2",
+						"expires_in":900
+					}`),
+				}, nil
+			}
+			return pluginapi.HTTPResponse{
+				StatusCode: 400,
+				Body:       []byte(`{"error":"invalid_grant","error_description":"session ended"}`),
+			}, nil
+		}
+		return pluginapi.HTTPResponse{StatusCode: 404}, nil
+	}
+
+	mgr := NewManager(NewHostBridge(host.call))
+	mgr.nowFn = func() time.Time { return now }
+	defer func() { _, _ = mgr.HandleCall(pluginabi.MethodPluginShutdown, nil) }()
+
+	activeRec := storedAuthRecord{
+		Type:         ProviderID,
+		ID:           "volcengine-ark-plan-oauth-ka1",
+		AuthMode:     authModeOAuth,
+		APIKey:       "ark-ka-active-12345678",
+		ClientID:     "trn:signin:::devtools/cross-device",
+		RefreshToken: "rt-ka-1",
+		STSAK:        "AKTP-ka-1",
+		STSSK:        "sk-ka-1",
+		STSToken:     "tok-ka-1",
+		STSExpiresAt: now.Add(5 * time.Minute).Format(time.RFC3339),
+		Edition:      "personal",
+		Tier:         "max",
+		Region:       "cn-beijing",
+	}
+	activeRaw, _ := json.Marshal(activeRec)
+	activeName := activeRec.ID + ".json"
+	activePath := host.writeAuthFile(activeName, activeRaw)
+
+	alreadyExpiredRec := storedAuthRecord{
+		Type:         ProviderID,
+		ID:           "volcengine-ark-plan-oauth-ka-dead",
+		AuthMode:     authModeOAuth,
+		APIKey:       "ark-ka-dead-12345678",
+		OAuthExpired: true,
+		Region:       "cn-beijing",
+	}
+	deadRaw, _ := json.Marshal(alreadyExpiredRec)
+	host.writeAuthFile(alreadyExpiredRec.ID+".json", deadRaw)
+
+	registerPlugin(t, mgr, "oauth:\n  keepalive-interval: \"12h\"\n")
+
+	// Phase 1: keepalive refreshes active OAuth record, persists rotated rt-ka-2, and skips already-expired record.
+	mgr.runOAuthKeepAliveOnce(context.Background())
+	if tokenCalls != 1 {
+		t.Fatalf("expected 1 keepalive token call, got %d", tokenCalls)
+	}
+	savedBytes, err := os.ReadFile(activePath)
+	if err != nil {
+		t.Fatalf("read saved auth file: %v", err)
+	}
+	var saved storedAuthRecord
+	if err := json.Unmarshal(savedBytes, &saved); err != nil {
+		t.Fatalf("unmarshal saved auth file: %v", err)
+	}
+	if saved.RefreshToken != "rt-ka-2" || saved.STSAK != "AKTP-ka-2" || saved.OAuthExpired {
+		t.Fatalf("expected rotated persisted keepalive record, got %+v", saved)
+	}
+
+	// Phase 2: terminal invalid_grant marks oauth_expired=true and preserves ark-... API key.
+	phase = 2
+	mgr.runOAuthKeepAliveOnce(context.Background())
+	if tokenCalls != 2 {
+		t.Fatalf("expected 2nd keepalive token call, got %d", tokenCalls)
+	}
+	savedBytes, _ = os.ReadFile(activePath)
+	var expired storedAuthRecord
+	_ = json.Unmarshal(savedBytes, &expired)
+	if !expired.OAuthExpired || expired.RefreshToken != "" || expired.APIKey != "ark-ka-active-12345678" {
+		t.Fatalf("expected keepalive terminal expiry to preserve api_key and mark oauth_expired, got %+v", expired)
+	}
+
+	// Phase 3: subsequent tick skips now-expired record without calling upstream again.
+	mgr.runOAuthKeepAliveOnce(context.Background())
+	if tokenCalls != 2 {
+		t.Fatalf("expected expired record to be skipped, got %d total calls", tokenCalls)
 	}
 }
 

@@ -153,3 +153,37 @@ api-keys:
 		t.Fatalf("expected duplicate error, got %v", err)
 	}
 }
+
+func TestOAuthKeepAliveIntervalConfig(t *testing.T) {
+	cfg, err := Load(nil)
+	if err != nil {
+		t.Fatalf("default Load failed: %v", err)
+	}
+	if cfg.OAuth.KeepAliveInterval != DefaultOAuthKeepAliveInterval {
+		t.Fatalf("expected default keepalive %v, got %v", DefaultOAuthKeepAliveInterval, cfg.OAuth.KeepAliveInterval)
+	}
+
+	for _, raw := range []string{"0", "0s", "off", "false"} {
+		c, err := Load([]byte("oauth:\n  keepalive-interval: \"" + raw + "\"\n"))
+		if err != nil {
+			t.Fatalf("Load(%q) failed: %v", raw, err)
+		}
+		if c.OAuth.KeepAliveInterval != 0 {
+			t.Fatalf("Load(%q) expected 0, got %v", raw, c.OAuth.KeepAliveInterval)
+		}
+	}
+
+	c, err := Load([]byte("oauth:\n  keepalive-interval: \"6h\"\n"))
+	if err != nil {
+		t.Fatalf("Load(6h) failed: %v", err)
+	}
+	if c.OAuth.KeepAliveInterval != 6*time.Hour {
+		t.Fatalf("expected 6h, got %v", c.OAuth.KeepAliveInterval)
+	}
+
+	for _, bad := range []string{"30s", "-5m", "notaduration"} {
+		if _, err := Load([]byte("oauth:\n  keepalive-interval: \"" + bad + "\"\n")); err == nil {
+			t.Fatalf("expected Load(%q) to fail", bad)
+		}
+	}
+}

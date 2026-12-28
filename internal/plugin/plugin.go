@@ -23,7 +23,7 @@ const (
 	pluginName        = "volcengine-ark-plan-cpa"
 	pluginDisplayName = "Volcengine Ark Plan"
 	pluginAuthor      = "nix18"
-	pluginVersion     = "0.1.5"
+	pluginVersion     = "0.1.6"
 	githubRepoURL     = "https://github.com/nix18/volcengine-ark-plan-cpa"
 	pluginLogo        = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI1MTIiIGhlaWdodD0iNTEyIiB2aWV3Qm94PSIwIDAgNTEyIDUxMiIgZmlsbD0ibm9uZSI+PHJlY3Qgd2lkdGg9IjUxMiIgaGVpZ2h0PSI1MTIiIHJ4PSI5NiIgZmlsbD0iIzE2NjRGRiIvPjxwYXRoIGQ9Ik0yNTYgOTZMNDA4IDM4NEgzNDBMMjU2IDIyMEwxNzIgMzg0SDEwNEwyNTYgOTZaIiBmaWxsPSJ3aGl0ZSIvPjxwYXRoIGQ9Ik0yNTYgMjc2TDMwNCAzODRIMjA4TDI1NiAyNzZaIiBmaWxsPSIjOTRCRkZGIi8+PC9zdmc+"
 )
@@ -324,9 +324,10 @@ func (m *Manager) handleLifecycle(request []byte) ([]byte, error) {
 	stop, done := make(chan struct{}), make(chan struct{})
 	m.stop, m.done = stop, done
 	interval := cfg.Catalog.RefreshInterval
+	keepAlive := cfg.OAuth.KeepAliveInterval
 	m.mu.Unlock()
 
-	m.startRefreshLoop(cfg, mgr, interval, stop, done)
+	m.startBackgroundLoops(cfg, mgr, interval, keepAlive, stop, done)
 	watchCtx, cancelWatch := context.WithTimeout(context.Background(), registerRefreshTimeout)
 	m.syncAuthWatch(watchCtx, cfg)
 	cancelWatch()
@@ -475,17 +476,18 @@ func (m *Manager) handleShutdown() ([]byte, error) {
 	return okEnvelope(struct{}{}), nil
 }
 
-func (m *Manager) startRefreshLoop(cfg config.Config, mgr *catalog.Manager, interval time.Duration, stop, done chan struct{}) {
+func (m *Manager) startBackgroundLoops(cfg config.Config, mgr *catalog.Manager, catalogInterval, keepAliveInterval time.Duration, stop, done chan struct{}) {
 	stopCtx, cancel := context.WithCancel(context.Background())
 	go func() {
 		<-stop
 		cancel()
 	}()
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
-		ticker := time.NewTicker(interval)
-		defer close(done)
+		defer wg.Done()
+		ticker := time.NewTicker(catalogInterval)
 		defer ticker.Stop()
-		defer cancel()
 		for {
 			select {
 			case <-stop:
@@ -512,6 +514,34 @@ func (m *Manager) startRefreshLoop(cfg config.Config, mgr *catalog.Manager, inte
 				}()
 			}
 		}
+	}()
+	if keepAliveInterval > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ticker := time.NewTicker(keepAliveInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+					func() {
+						defer func() {
+							if r := recover(); r != nil && m.bridge != nil {
+								_ = m.bridge.Log("error", "oauth keepalive panicked", nil)
+							}
+						}()
+						m.runOAuthKeepAliveOnce(stopCtx)
+					}()
+				}
+			}
+		}()
+	}
+	go func() {
+		wg.Wait()
+		cancel()
+		close(done)
 	}()
 }
 

@@ -17,9 +17,10 @@ const (
 	DefaultOpenAPIURL        = "https://open.volcengineapi.com"
 	DefaultSSOURL            = "https://signin.volcengine.com"
 	DefaultRegion            = "cn-beijing"
-	DefaultModelPrefix       = "ark-plan"
-	DefaultRefreshInterval   = 15 * time.Minute
-	DefaultRequestTimeout    = 5 * time.Minute
+	DefaultModelPrefix            = "ark-plan"
+	DefaultRefreshInterval        = 15 * time.Minute
+	DefaultOAuthKeepAliveInterval = 12 * time.Hour
+	DefaultRequestTimeout         = 5 * time.Minute
 	DefaultStreamIdleTimeout = 5 * time.Minute
 	DefaultMaxStreamDuration = 30 * time.Minute
 	DefaultMaxResponseBytes  = int64(67108864) // 64 MiB
@@ -47,6 +48,10 @@ type Catalog struct {
 	StaleWhileUnavailable bool
 }
 
+type OAuth struct {
+	KeepAliveInterval time.Duration
+}
+
 type Protocols struct {
 	ChatCompletions bool
 	Messages        bool
@@ -61,6 +66,7 @@ type Config struct {
 	ModelPrefix       ModelPrefix
 	APIKeys           []APIKey
 	Catalog           Catalog
+	OAuth             OAuth
 	Protocols         Protocols
 	ModelWhitelist    []string
 	CustomModels      []string
@@ -94,6 +100,7 @@ type rawConfig struct {
 	ModelPrefix       rawPrefix    `yaml:"model-prefix"`
 	APIKeys           []rawKey     `yaml:"api-keys"`
 	Catalog           rawCatalog   `yaml:"catalog"`
+	OAuth             rawOAuth     `yaml:"oauth"`
 	Protocols         rawProtocols `yaml:"protocols"`
 	ModelsWhitelist   []string     `yaml:"models-whitelist"`
 	CustomModels      []string     `yaml:"custom-models"`
@@ -139,6 +146,10 @@ type rawCatalog struct {
 	StaleWhileUnavailable *bool   `yaml:"stale-while-unavailable"`
 }
 
+type rawOAuth struct {
+	KeepAliveInterval *string `yaml:"keepalive-interval"`
+}
+
 type rawProtocols struct {
 	ChatCompletions *bool `yaml:"chat-completions"`
 	Messages        *bool `yaml:"messages"`
@@ -182,6 +193,10 @@ func Load(yamlBytes []byte) (Config, error) {
 	}
 
 	refreshInterval, err := parseDuration("catalog.refresh-interval", raw.Catalog.RefreshInterval, DefaultRefreshInterval)
+	if err != nil {
+		return Config{}, err
+	}
+	oauthKeepAlive, err := parseOptionalInterval("oauth.keepalive-interval", raw.OAuth.KeepAliveInterval, DefaultOAuthKeepAliveInterval)
 	if err != nil {
 		return Config{}, err
 	}
@@ -244,6 +259,9 @@ func Load(yamlBytes []byte) (Config, error) {
 		Catalog: Catalog{
 			RefreshInterval:       refreshInterval,
 			StaleWhileUnavailable: orDefault(raw.Catalog.StaleWhileUnavailable, true),
+		},
+		OAuth: OAuth{
+			KeepAliveInterval: oauthKeepAlive,
 		},
 		Protocols: Protocols{
 			ChatCompletions: orDefault(raw.Protocols.ChatCompletions, true),
@@ -361,6 +379,9 @@ func (c Config) validate() error {
 	if c.Catalog.RefreshInterval < time.Minute {
 		return fmt.Errorf("catalog.refresh-interval: must be at least 1m")
 	}
+	if c.OAuth.KeepAliveInterval < 0 || (c.OAuth.KeepAliveInterval > 0 && c.OAuth.KeepAliveInterval < time.Minute) {
+		return fmt.Errorf("oauth.keepalive-interval: must be 0 (disabled) or at least 1m")
+	}
 	if c.MaxResponseBytes <= 0 {
 		return fmt.Errorf("max-response-bytes: must be positive")
 	}
@@ -460,6 +481,22 @@ func parseDuration(name string, p *string, def time.Duration) (time.Duration, er
 		return def, nil
 	}
 	d, err := time.ParseDuration(strings.TrimSpace(*p))
+	if err != nil {
+		return 0, fmt.Errorf("%s: invalid duration", name)
+	}
+	return d, nil
+}
+
+func parseOptionalInterval(name string, p *string, def time.Duration) (time.Duration, error) {
+	if p == nil || strings.TrimSpace(*p) == "" {
+		return def, nil
+	}
+	s := strings.TrimSpace(*p)
+	switch strings.ToLower(s) {
+	case "0", "off", "false":
+		return 0, nil
+	}
+	d, err := time.ParseDuration(s)
 	if err != nil {
 		return 0, fmt.Errorf("%s: invalid duration", name)
 	}

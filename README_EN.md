@@ -98,6 +98,10 @@ plugins:
         refresh-interval: "15m"
         stale-while-unavailable: true
 
+      oauth:
+        # Background OAuth keep-alive refresh interval (default 12h, min 1m, "0" to disable)
+        keepalive-interval: "12h"
+
       protocols:
         chat-completions: true
         messages: true
@@ -125,6 +129,7 @@ plugins:
 | `model-prefix.apply-to-response` | `true` | Rewrite echoed bare upstream IDs back to the prefixed ID (real `ark-code-latest` routing stays visible). |
 | `catalog.refresh-interval` | `15m` | Dynamic catalog refresh interval (minimum `1m`). |
 | `catalog.stale-while-unavailable` | `true` | Retain last catalog on refresh failure; fall back to built-in catalog on cold start. |
+| `oauth.keepalive-interval` | `12h` | Background OAuth keep-alive refresh interval (minimum `1m`, set `0` to disable). |
 | `protocols.*` | `true` | Enable/disable `chat-completions`, `messages`, or `responses`. |
 | `request-timeout` | `5m` | Non-streaming request and stream start timeout. |
 | `stream-idle-timeout` | `5m` | Max silence between stream chunks. |
