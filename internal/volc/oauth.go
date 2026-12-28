@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -89,6 +90,20 @@ func (e *OAuthTransientError) Error() string {
 		return fmt.Sprintf("volcengine oauth temporary error (http %d): %s", e.StatusCode, errclass.Redact(e.Message))
 	}
 	return fmt.Sprintf("volcengine oauth temporary error (http %d)", e.StatusCode)
+}
+
+// IsOAuthTerminalError reports whether err represents a terminal OAuth rejection
+// (such as invalid_grant or expired_token) that requires interactive re-login.
+func IsOAuthTerminalError(err error) bool {
+	var term *OAuthTerminalError
+	return errors.As(err, &term)
+}
+
+// IsOAuthTransientError reports whether err represents a temporary OAuth failure
+// (network error, timeout, 429, or 5xx) that can be retried later.
+func IsOAuthTransientError(err error) bool {
+	var trans *OAuthTransientError
+	return errors.As(err, &trans)
 }
 
 // StartDeviceAuth initiates a Volcengine SSO OAuth2 Device Authorization Grant flow.
@@ -267,10 +282,44 @@ func (c *Client) RefreshDeviceToken(ctx context.Context, clientID, refreshToken 
 		Body: []byte(form.Encode()),
 	})
 	if err != nil {
-		return DeviceTokenResult{}, fmt.Errorf("refresh Volcengine OAuth token failed: %s", errclass.Redact(err.Error()))
+		return DeviceTokenResult{}, &OAuthTransientError{Message: err.Error()}
+	}
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
+		return DeviceTokenResult{}, &OAuthTransientError{
+			StatusCode: resp.StatusCode,
+			Message:    extractOAuthError(resp.Body),
+		}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return DeviceTokenResult{}, fmt.Errorf("refresh Volcengine OAuth token failed (http %d): %s", resp.StatusCode, errclass.Redact(extractOAuthError(resp.Body)))
+		var errBody struct {
+			Error            string `json:"error"`
+			ErrorDescription string `json:"error_description"`
+		}
+		_ = json.Unmarshal(resp.Body, &errBody)
+		code := strings.ToLower(strings.TrimSpace(errBody.Error))
+		desc := firstNonEmpty(errBody.ErrorDescription, extractOAuthError(resp.Body))
+		switch code {
+		case "server_error", "temporarily_unavailable":
+			return DeviceTokenResult{}, &OAuthTransientError{
+				StatusCode: resp.StatusCode,
+				Message:    firstNonEmpty(desc, code),
+			}
+		case "invalid_grant", "expired_token", "access_denied", "unauthorized_client", "invalid_token":
+			return DeviceTokenResult{}, &OAuthTerminalError{
+				Code:        code,
+				Description: desc,
+			}
+		}
+		if resp.StatusCode == http.StatusUnauthorized {
+			if code == "" {
+				code = "unauthorized"
+			}
+			return DeviceTokenResult{}, &OAuthTerminalError{
+				Code:        code,
+				Description: desc,
+			}
+		}
+		return DeviceTokenResult{}, fmt.Errorf("refresh Volcengine OAuth token failed (http %d): %s", resp.StatusCode, errclass.Redact(desc))
 	}
 	return parseTokenResponse(resp.Body, refreshToken)
 }

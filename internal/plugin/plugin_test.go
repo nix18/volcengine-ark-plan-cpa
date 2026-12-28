@@ -873,6 +873,277 @@ func TestPayloadPriorityAndThinkingMetadata(t *testing.T) {
 	}
 }
 
+func TestOAuthRefreshTokenRotationSerializedBetweenQuotaAndRefreshAuth(t *testing.T) {
+	host := newFakeHost(t)
+	var mu sync.Mutex
+	now := time.Date(2026, 4, 15, 10, 0, 0, 0, time.UTC)
+	activeRT := "rt-1"
+	refreshCalls := 0
+
+	host.httpHandler = func(req hostHTTPReq) (pluginapi.HTTPResponse, error) {
+		if strings.HasSuffix(req.URL, "/authorize/oauth/token") {
+			form, _ := url.ParseQuery(string(req.Body))
+			gotRT := form.Get("refresh_token")
+			mu.Lock()
+			defer mu.Unlock()
+			refreshCalls++
+			if gotRT != activeRT {
+				return pluginapi.HTTPResponse{
+					StatusCode: 400,
+					Body:       []byte(`{"error":"invalid_grant","error_description":"refresh token already rotated"}`),
+				}, nil
+			}
+			var nextRT, nextAK string
+			switch activeRT {
+			case "rt-1":
+				nextRT, nextAK = "rt-2", "AKTP-rot-2"
+			case "rt-2":
+				nextRT, nextAK = "rt-3", "AKTP-rot-3"
+			default:
+				nextRT, nextAK = "rt-4", "AKTP-rot-4"
+			}
+			activeRT = nextRT
+			body, _ := json.Marshal(map[string]any{
+				"access_token":  `{"access_key_id":"` + nextAK + `","secret_access_key":"sk-rot","session_token":"tok-rot"}`,
+				"refresh_token": nextRT,
+				"expires_in":    900,
+			})
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: body}, nil
+		}
+		u, _ := url.Parse(req.URL)
+		if u.Query().Get("Action") == "GetAFPUsage" {
+			return okRPC(map[string]any{
+				"PlanType":    "max",
+				"AFPFiveHour": map[string]any{"Quota": 100, "Used": 10, "ResetTime": 1776260000},
+			}), nil
+		}
+		return pluginapi.HTTPResponse{StatusCode: 404}, nil
+	}
+
+	mgr := NewManager(NewHostBridge(host.call))
+	mgr.nowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	defer func() { _, _ = mgr.HandleCall(pluginabi.MethodPluginShutdown, nil) }()
+	registerPlugin(t, mgr, "")
+
+	initialRec := storedAuthRecord{
+		Type:         ProviderID,
+		ID:           "volcengine-ark-plan-oauth-rot",
+		AuthMode:     authModeOAuth,
+		APIKey:       "ark-rot-test-key-1234",
+		ClientID:     "trn:signin:::devtools/cross-device",
+		RefreshToken: "rt-1",
+		STSAK:        "AKTP-expired",
+		STSSK:        "sk-expired",
+		STSToken:     "tok-expired",
+		STSExpiresAt: now.Add(-2 * time.Minute).Format(time.RFC3339),
+		Edition:      "personal",
+		Tier:         "max",
+		Region:       "cn-beijing",
+	}
+	diskJSON, _ := json.Marshal(initialRec)
+	diskAttrs := buildOAuthAttributes(initialRec)
+
+	// 1. FetchQuota triggers in-memory STS refresh and rotates rt-1 -> rt-2.
+	qReq, _ := json.Marshal(pluginapi.QuotaFetchRequest{
+		AuthID:      initialRec.ID,
+		Provider:    ProviderID,
+		StorageJSON: diskJSON,
+		Attributes:  diskAttrs,
+	})
+	var qResp pluginapi.QuotaFetchResponse
+	if env := decodeTestEnvelope(t, mustInvoke(t, mgr, pluginabi.MethodQuotaFetch, qReq), &qResp); !env.OK {
+		t.Fatalf("FetchQuota 1 failed: %+v", env.Error)
+	}
+
+	// 2. RefreshAuth runs with stale disk JSON (rt-1) and flushes in-memory rt-2 without calling upstream again.
+	rReq, _ := json.Marshal(pluginapi.AuthRefreshRequest{
+		AuthID:       initialRec.ID,
+		AuthProvider: ProviderID,
+		StorageJSON:  diskJSON,
+		Attributes:   diskAttrs,
+	})
+	var rResp pluginapi.AuthRefreshResponse
+	if env := decodeTestEnvelope(t, mustInvoke(t, mgr, pluginabi.MethodAuthRefresh, rReq), &rResp); !env.OK {
+		t.Fatalf("RefreshAuth 1 failed: %+v", env.Error)
+	}
+	if rResp.Auth.Attributes["refresh_token"] != "rt-2" || rResp.Auth.Attributes["sts_ak"] != "AKTP-rot-2" {
+		t.Fatalf("expected RefreshAuth to flush rotated rt-2 / AKTP-rot-2, got %+v", rResp.Auth.Attributes)
+	}
+	mu.Lock()
+	callsAfterFlush := refreshCalls
+	mu.Unlock()
+	if callsAfterFlush != 1 {
+		t.Fatalf("expected exactly 1 upstream refresh call after flush, got %d", callsAfterFlush)
+	}
+
+	// 3. Advance past STS expiry and run RefreshAuth + FetchQuota concurrently; lock must serialize to 1 call (rt-2 -> rt-3).
+	mu.Lock()
+	now = now.Add(16 * time.Minute)
+	mu.Unlock()
+
+	rReq2, _ := json.Marshal(pluginapi.AuthRefreshRequest{
+		AuthID:       initialRec.ID,
+		AuthProvider: ProviderID,
+		StorageJSON:  rResp.Auth.StorageJSON,
+		Attributes:   rResp.Auth.Attributes,
+	})
+	qReq2, _ := json.Marshal(pluginapi.QuotaFetchRequest{
+		AuthID:      initialRec.ID,
+		Provider:    ProviderID,
+		StorageJSON: rResp.Auth.StorageJSON,
+		Attributes:  rResp.Auth.Attributes,
+	})
+
+	var wg sync.WaitGroup
+	var rOut, qOut []byte
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		rOut = mustInvoke(t, mgr, pluginabi.MethodAuthRefresh, rReq2)
+	}()
+	go func() {
+		defer wg.Done()
+		qOut = mustInvoke(t, mgr, pluginabi.MethodQuotaFetch, qReq2)
+	}()
+	wg.Wait()
+
+	var rResp2 pluginapi.AuthRefreshResponse
+	if env := decodeTestEnvelope(t, rOut, &rResp2); !env.OK {
+		t.Fatalf("concurrent RefreshAuth failed: %+v", env.Error)
+	}
+	var qResp2 pluginapi.QuotaFetchResponse
+	if env := decodeTestEnvelope(t, qOut, &qResp2); !env.OK {
+		t.Fatalf("concurrent FetchQuota failed: %+v", env.Error)
+	}
+	if rResp2.Auth.Attributes["refresh_token"] != "rt-3" || rResp2.Auth.Attributes["sts_ak"] != "AKTP-rot-3" {
+		t.Fatalf("expected rotated rt-3 / AKTP-rot-3, got %+v", rResp2.Auth.Attributes)
+	}
+	mu.Lock()
+	totalCalls := refreshCalls
+	mu.Unlock()
+	if totalCalls != 2 {
+		t.Fatalf("expected exactly 2 total upstream refreshes across serialized concurrency, got %d", totalCalls)
+	}
+}
+
+func TestOAuthExpiryKeepAliveAndTransientRetry(t *testing.T) {
+	host := newFakeHost(t)
+	now := time.Date(2026, 4, 15, 10, 0, 0, 0, time.UTC)
+	oauthStatus := 503
+	oauthBody := `{"error":"temporarily_unavailable"}`
+
+	host.httpHandler = func(req hostHTTPReq) (pluginapi.HTTPResponse, error) {
+		if strings.HasSuffix(req.URL, "/authorize/oauth/token") {
+			return pluginapi.HTTPResponse{StatusCode: oauthStatus, Body: []byte(oauthBody)}, nil
+		}
+		if strings.HasSuffix(req.URL, "/api/plan/v3/chat/completions") {
+			return pluginapi.HTTPResponse{
+				StatusCode: 200,
+				Body:       []byte(`{"id":"chat-keepalive","model":"doubao-seed-2.1-pro","choices":[]}`),
+			}, nil
+		}
+		return pluginapi.HTTPResponse{StatusCode: 404}, nil
+	}
+
+	mgr := NewManager(NewHostBridge(host.call))
+	mgr.nowFn = func() time.Time { return now }
+	defer func() { _, _ = mgr.HandleCall(pluginabi.MethodPluginShutdown, nil) }()
+	registerPlugin(t, mgr, "")
+
+	rec := storedAuthRecord{
+		Type:         ProviderID,
+		ID:           "volcengine-ark-plan-oauth-keepalive",
+		AuthMode:     authModeOAuth,
+		APIKey:       "ark-keepalive-key-12345678",
+		RefreshToken: "rt-expiring",
+		STSAK:        "AKTP-old",
+		STSSK:        "sk-old",
+		STSToken:     "tok-old",
+		STSExpiresAt: now.Add(-1 * time.Minute).Format(time.RFC3339),
+		Edition:      "personal",
+		Tier:         "max",
+		Region:       "cn-beijing",
+	}
+	rawRec, _ := json.Marshal(rec)
+	attrs := buildOAuthAttributes(rec)
+
+	// 1. Transient 503 keeps credential alive, preserves refresh_token, and schedules retry in 2m.
+	rReq, _ := json.Marshal(pluginapi.AuthRefreshRequest{
+		AuthID:       rec.ID,
+		AuthProvider: ProviderID,
+		StorageJSON:  rawRec,
+		Attributes:   attrs,
+	})
+	var transientResp pluginapi.AuthRefreshResponse
+	if env := decodeTestEnvelope(t, mustInvoke(t, mgr, pluginabi.MethodAuthRefresh, rReq), &transientResp); !env.OK {
+		t.Fatalf("transient RefreshAuth should keep alive, got err: %+v", env.Error)
+	}
+	if transientResp.Auth.Attributes["refresh_token"] != "rt-expiring" || transientResp.Auth.Attributes["oauth_expired"] != "" {
+		t.Fatalf("transient error must preserve refresh_token and not mark expired: %+v", transientResp.Auth.Attributes)
+	}
+	if !transientResp.NextRefreshAfter.Equal(now.Add(oauthTransientRetryDelay)) {
+		t.Fatalf("expected 2m transient retry, got %v", transientResp.NextRefreshAfter)
+	}
+
+	// 2. Terminal invalid_grant keeps ark-... alive, marks oauth_expired=true, and stops refresh scheduling.
+	oauthStatus = 400
+	oauthBody = `{"error":"invalid_grant","error_description":"refresh token expired"}`
+	var expiredResp pluginapi.AuthRefreshResponse
+	if env := decodeTestEnvelope(t, mustInvoke(t, mgr, pluginabi.MethodAuthRefresh, rReq), &expiredResp); !env.OK {
+		t.Fatalf("terminal RefreshAuth with ark-... key should keep alive, got err: %+v", env.Error)
+	}
+	if expiredResp.Auth.Attributes["api_key"] != "ark-keepalive-key-12345678" ||
+		expiredResp.Auth.Attributes["oauth_expired"] != "true" ||
+		expiredResp.Auth.Attributes["refresh_token"] != "" ||
+		!expiredResp.NextRefreshAfter.IsZero() {
+		t.Fatalf("unexpected keep-alive expired auth: %+v next=%v", expiredResp.Auth.Attributes, expiredResp.NextRefreshAfter)
+	}
+
+	// 3. ParseAuth on the kept-alive record publishes active OAuth models and schedules no refresh.
+	parseReq, _ := json.Marshal(pluginapi.AuthParseRequest{
+		Provider: ProviderID,
+		FileName: rec.ID + ".json",
+		RawJSON:  expiredResp.Auth.StorageJSON,
+	})
+	var parseResp pluginapi.AuthParseResponse
+	if env := decodeTestEnvelope(t, mustInvoke(t, mgr, pluginabi.MethodAuthParse, parseReq), &parseResp); !env.OK {
+		t.Fatalf("ParseAuth failed: %+v", env.Error)
+	}
+	if !parseResp.Handled || parseResp.Auth.Attributes["oauth_expired"] != "true" || !parseResp.Auth.NextRefreshAfter.IsZero() {
+		t.Fatalf("unexpected ParseAuth for expired keep-alive OAuth: %+v", parseResp)
+	}
+
+	// 4. Inference with the preserved ark-... API key still works!
+	execReq, _ := json.Marshal(executorRequest{
+		ExecutorRequest: pluginapi.ExecutorRequest{
+			AuthProvider:    ProviderID,
+			AuthAttributes:  parseResp.Auth.Attributes,
+			SourceFormat:    "openai",
+			Model:           "ark-plan/doubao-seed-2.1-pro",
+			OriginalRequest: []byte(`{"model":"ark-plan/doubao-seed-2.1-pro","messages":[{"role":"user","content":"hi"}]}`),
+		},
+	})
+	if env := decodeTestEnvelope(t, mustInvoke(t, mgr, pluginabi.MethodExecutorExecute, execReq), nil); !env.OK {
+		t.Fatalf("inference with kept-alive ark-... key failed: %+v", env.Error)
+	}
+
+	// 5. Quota query returns clear actionable re-login message.
+	qReq, _ := json.Marshal(pluginapi.QuotaFetchRequest{
+		AuthID:      rec.ID,
+		Provider:    ProviderID,
+		StorageJSON: expiredResp.Auth.StorageJSON,
+		Attributes:  expiredResp.Auth.Attributes,
+	})
+	qEnv := decodeTestEnvelope(t, mustInvoke(t, mgr, pluginabi.MethodQuotaFetch, qReq), nil)
+	if qEnv.OK || qEnv.Error == nil || !strings.Contains(qEnv.Error.Message, "remains active") {
+		t.Fatalf("expected actionable OAuth expired quota error, got %+v", qEnv)
+	}
+}
+
 func mustInvoke(t *testing.T, mgr *Manager, method string, req []byte) []byte {
 	t.Helper()
 	out, err := mgr.HandleCall(method, req)

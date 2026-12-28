@@ -26,8 +26,9 @@ const (
 	authModeOAuth  = "oauth"
 	authModeAPIKey = "api_key"
 
-	agentPlanConsoleURL  = "https://ark.volcengine.com/region:cn-beijing/subscription/agent-plan"
-	maxTransientPollErrs = 5
+	agentPlanConsoleURL      = "https://ark.volcengine.com/region:cn-beijing/subscription/agent-plan"
+	maxTransientPollErrs     = 5
+	oauthTransientRetryDelay = 2 * time.Minute
 )
 
 type storedAuthRecord struct {
@@ -45,6 +46,7 @@ type storedAuthRecord struct {
 	STSSK        string `json:"sts_sk,omitempty"`
 	STSToken     string `json:"sts_token,omitempty"`
 	STSExpiresAt string `json:"sts_expires_at,omitempty"`
+	OAuthExpired bool   `json:"oauth_expired,omitempty"`
 	AccountID    string `json:"account_id,omitempty"`
 	TRN          string `json:"trn,omitempty"`
 	Edition      string `json:"edition,omitempty"`
@@ -129,8 +131,12 @@ func (m *Manager) ParseAuth(_ context.Context, req pluginapi.AuthParseRequest) (
 		setIfNonEmpty(attrs, "edition", raw.Edition)
 		setIfNonEmpty(attrs, "tier", raw.Tier)
 		setIfNonEmpty(attrs, "seat_id", raw.SeatID)
-		if exp, err := time.Parse(time.RFC3339, strings.TrimSpace(raw.STSExpiresAt)); err == nil {
-			nextRefresh = volc.NextRefreshTime(m.now(), exp)
+		if raw.OAuthExpired {
+			attrs["oauth_expired"] = "true"
+		} else if strings.TrimSpace(raw.RefreshToken) != "" {
+			if exp, err := time.Parse(time.RFC3339, strings.TrimSpace(raw.STSExpiresAt)); err == nil {
+				nextRefresh = volc.NextRefreshTime(m.now(), exp)
+			}
 		}
 		label = strings.TrimSpace(raw.Label)
 		if label == "" {
@@ -429,6 +435,9 @@ func (m *Manager) PollLogin(ctx context.Context, req pluginapi.AuthLoginPollRequ
 }
 
 // RefreshAuth refreshes STS credentials for OAuth auths and leaves manual API-key auths unchanged.
+// Refreshes are serialized per auth with FetchQuota to prevent refresh_token rotation races.
+// When the OAuth refresh_token expires but a provisioned ark-... API key is present, the
+// credential is kept alive for inference and STS refresh scheduling stops until re-login.
 func (m *Manager) RefreshAuth(ctx context.Context, req pluginapi.AuthRefreshRequest) (pluginapi.AuthRefreshResponse, error) {
 	var rec storedAuthRecord
 	if len(req.StorageJSON) > 0 {
@@ -450,33 +459,74 @@ func (m *Manager) RefreshAuth(ctx context.Context, req pluginapi.AuthRefreshRequ
 		}, nil
 	}
 
-	refreshToken := strings.TrimSpace(rec.RefreshToken)
-	if refreshToken == "" {
-		refreshToken = strings.TrimSpace(req.Attributes["refresh_token"])
+	if rec.Type == "" {
+		rec.Type = ProviderID
 	}
-	clientID := strings.TrimSpace(rec.ClientID)
-	if clientID == "" {
-		clientID = strings.TrimSpace(req.Attributes["client_id"])
+	if rec.ID == "" {
+		rec.ID = req.AuthID
 	}
-	if clientID == "" {
-		clientID = volc.OAuthClientID
+	rec.AuthMode = authModeOAuth
+	if rec.APIKey == "" {
+		rec.APIKey = strings.TrimSpace(req.Attributes["api_key"])
 	}
-	if refreshToken == "" {
-		return pluginapi.AuthRefreshResponse{}, fmt.Errorf("volcengine OAuth credential has no refresh_token; please log in again")
+	if rec.AccountID == "" {
+		rec.AccountID = strings.TrimSpace(req.Attributes["account_id"])
+	}
+	if rec.TRN == "" {
+		rec.TRN = strings.TrimSpace(req.Attributes["trn"])
+	}
+	if rec.Edition == "" {
+		rec.Edition = strings.TrimSpace(req.Attributes["edition"])
+	}
+	if rec.Tier == "" {
+		rec.Tier = strings.TrimSpace(req.Attributes["tier"])
+	}
+	if rec.SeatID == "" {
+		rec.SeatID = strings.TrimSpace(req.Attributes["seat_id"])
 	}
 
 	m.mu.RLock()
 	cfg := m.cfg
 	m.mu.RUnlock()
-	region := strings.TrimSpace(rec.Region)
-	if region == "" {
-		region = strings.TrimSpace(req.Attributes["region"])
+	region := firstNonEmptyStr(rec.Region, req.Attributes["region"], cfg.Region, config.DefaultRegion)
+	rec.Region = region
+
+	clientID := firstNonEmptyStr(rec.ClientID, req.Attributes["client_id"], volc.OAuthClientID)
+	rec.ClientID = clientID
+
+	authKey := firstNonEmptyStr(rec.ID, req.AuthID)
+	unlock := m.lockSTSRefresh(authKey)
+	defer unlock()
+
+	now := m.now()
+	diskRefreshToken := firstNonEmptyStr(rec.RefreshToken, req.Attributes["refresh_token"])
+	diskExpiresAt, _ := time.Parse(time.RFC3339, firstNonEmptyStr(rec.STSExpiresAt, req.Attributes["sts_expires_at"]))
+	cached, hasCached := m.getCachedSTS(authKey)
+
+	// If FetchQuota already refreshed STS or rotated refresh_token in memory ahead of disk,
+	// persist that fresher state directly without consuming the rotated token again.
+	if hasCached && cached.creds.Valid() && now.Add(stsRefreshLeeway).Before(cached.expiresAt) &&
+		(cached.expiresAt.After(diskExpiresAt) || (cached.refreshToken != "" && cached.refreshToken != diskRefreshToken)) {
+		rec.RefreshToken = firstNonEmptyStr(cached.refreshToken, diskRefreshToken)
+		rec.STSAK = cached.creds.AccessKeyID
+		rec.STSSK = cached.creds.SecretAccessKey
+		rec.STSToken = cached.creds.SessionToken
+		rec.STSExpiresAt = cached.expiresAt.UTC().Format(time.RFC3339)
+		rec.OAuthExpired = false
+		return buildOAuthRefreshResponse(rec, req.Metadata, volc.NextRefreshTime(now, cached.expiresAt))
 	}
-	if region == "" {
-		region = cfg.Region
+
+	refreshToken := diskRefreshToken
+	if hasCached && cached.refreshToken != "" && !diskExpiresAt.After(cached.expiresAt) {
+		refreshToken = cached.refreshToken
 	}
-	if region == "" {
-		region = config.DefaultRegion
+
+	oauthExpired := rec.OAuthExpired || strings.EqualFold(strings.TrimSpace(req.Attributes["oauth_expired"]), "true")
+	if refreshToken == "" || (oauthExpired && diskRefreshToken == "") {
+		if rec.APIKey != "" {
+			return m.keepAliveExpiredOAuth(rec, req.Metadata)
+		}
+		return pluginapi.AuthRefreshResponse{}, fmt.Errorf("volcengine OAuth credential has no refresh_token; please log in again")
 	}
 
 	timeout := cfg.RequestTimeout
@@ -488,11 +538,31 @@ func (m *Manager) RefreshAuth(ctx context.Context, req pluginapi.AuthRefreshRequ
 
 	client := m.volcClient(cfg, region)
 	tok, err := client.RefreshDeviceToken(reqCtx, clientID, refreshToken)
+	if err != nil && volc.IsOAuthTerminalError(err) && diskRefreshToken != "" && diskRefreshToken != refreshToken {
+		// Fallback to disk refresh_token once in case another login updated storage.
+		tok, err = client.RefreshDeviceToken(reqCtx, clientID, diskRefreshToken)
+	}
 	if err != nil {
+		if volc.IsOAuthTerminalError(err) {
+			m.deleteCachedSTS(authKey)
+			if rec.APIKey != "" {
+				if m.bridge != nil {
+					_ = m.bridge.Log("warn", "Volcengine OAuth session expired; keeping ark-... inference active until re-login", nil)
+				}
+				return m.keepAliveExpiredOAuth(rec, req.Metadata)
+			}
+			return pluginapi.AuthRefreshResponse{}, err
+		}
+		if rec.APIKey != "" {
+			if m.bridge != nil {
+				_ = m.bridge.Log("warn", fmt.Sprintf("Volcengine OAuth STS refresh failed transiently (%s); keeping ark-... inference active and retrying", errclass.Redact(err.Error())), nil)
+			}
+			rec.RefreshToken = refreshToken
+			return buildOAuthRefreshResponse(rec, req.Metadata, now.Add(oauthTransientRetryDelay))
+		}
 		return pluginapi.AuthRefreshResponse{}, err
 	}
 
-	now := m.now()
 	expiresAt := now.Add(time.Duration(tok.ExpiresIn) * time.Second)
 	nextRefresh := volc.NextRefreshTime(now, expiresAt)
 
@@ -502,37 +572,17 @@ func (m *Manager) RefreshAuth(ctx context.Context, req pluginapi.AuthRefreshRequ
 		SessionToken:    tok.SessionToken,
 	}
 
-	if rec.Type == "" {
-		rec.Type = ProviderID
-	}
-	if rec.ID == "" {
-		rec.ID = req.AuthID
-	}
-	rec.AuthMode = authModeOAuth
-	rec.ClientID = clientID
 	rec.RefreshToken = tok.RefreshToken
 	rec.STSAK = tok.AccessKeyID
 	rec.STSSK = tok.SecretAccessKey
 	rec.STSToken = tok.SessionToken
 	rec.STSExpiresAt = expiresAt.UTC().Format(time.RFC3339)
-	rec.Region = region
+	rec.OAuthExpired = false
 	if tok.AccountID != "" {
 		rec.AccountID = tok.AccountID
 	}
 	if tok.TRN != "" {
 		rec.TRN = tok.TRN
-	}
-	if rec.APIKey == "" {
-		rec.APIKey = strings.TrimSpace(req.Attributes["api_key"])
-	}
-	if rec.Edition == "" {
-		rec.Edition = strings.TrimSpace(req.Attributes["edition"])
-	}
-	if rec.Tier == "" {
-		rec.Tier = strings.TrimSpace(req.Attributes["tier"])
-	}
-	if rec.SeatID == "" {
-		rec.SeatID = strings.TrimSpace(req.Attributes["seat_id"])
 	}
 	if rec.APIKey == "" {
 		if plan, pErr := client.DetectPlan(reqCtx, stsCreds); pErr == nil && plan.Active {
@@ -545,17 +595,30 @@ func (m *Manager) RefreshAuth(ctx context.Context, req pluginapi.AuthRefreshRequ
 		}
 	}
 
+	m.putCachedSTS(authKey, cachedSTS{
+		creds:        stsCreds,
+		refreshToken: tok.RefreshToken,
+		expiresAt:    expiresAt,
+	})
+	return buildOAuthRefreshResponse(rec, req.Metadata, nextRefresh)
+}
+
+func (m *Manager) keepAliveExpiredOAuth(rec storedAuthRecord, meta map[string]any) (pluginapi.AuthRefreshResponse, error) {
+	rec.RefreshToken = ""
+	rec.STSAK = ""
+	rec.STSSK = ""
+	rec.STSToken = ""
+	rec.STSExpiresAt = ""
+	rec.OAuthExpired = true
+	return buildOAuthRefreshResponse(rec, meta, time.Time{})
+}
+
+func buildOAuthRefreshResponse(rec storedAuthRecord, meta map[string]any, nextRefresh time.Time) (pluginapi.AuthRefreshResponse, error) {
 	rawJSON, err := json.Marshal(rec)
 	if err != nil {
 		return pluginapi.AuthRefreshResponse{}, fmt.Errorf("encode refreshed Volcengine OAuth record failed")
 	}
 	attrs := buildOAuthAttributes(rec)
-	m.putCachedSTS(rec.ID, cachedSTS{
-		creds:        stsCreds,
-		refreshToken: tok.RefreshToken,
-		expiresAt:    expiresAt,
-	})
-
 	label := strings.TrimSpace(rec.Label)
 	if label == "" {
 		label = oauthAccountLabel(rec.AccountID, rec.Edition, rec.Tier)
@@ -566,7 +629,7 @@ func (m *Manager) RefreshAuth(ctx context.Context, req pluginapi.AuthRefreshRequ
 			ID:               rec.ID,
 			Label:            label,
 			StorageJSON:      rawJSON,
-			Metadata:         req.Metadata,
+			Metadata:         meta,
 			Attributes:       attrs,
 			NextRefreshAfter: nextRefresh,
 		},
@@ -605,6 +668,9 @@ func buildOAuthAttributes(rec storedAuthRecord) map[string]string {
 	setIfNonEmpty(attrs, "edition", rec.Edition)
 	setIfNonEmpty(attrs, "tier", rec.Tier)
 	setIfNonEmpty(attrs, "seat_id", rec.SeatID)
+	if rec.OAuthExpired {
+		attrs["oauth_expired"] = "true"
+	}
 	return attrs
 }
 

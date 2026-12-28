@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -116,11 +117,15 @@ func (m *Manager) resolveControlPlaneCreds(
 ) (volc.Credentials, error) {
 	mode := strings.ToLower(firstNonEmptyStr(req.Attributes["auth_mode"], stored.AuthMode))
 	if mode == authModeOAuth || firstNonEmptyStr(req.Attributes["refresh_token"], stored.RefreshToken) != "" {
-		now := m.now()
 		authKey := firstNonEmptyStr(req.AuthID, stored.ID, req.AuthIndex)
+		unlock := m.lockSTSRefresh(authKey)
+		defer unlock()
+
+		now := m.now()
 
 		// Prefer in-memory refreshed STS if valid and fresh.
-		if cached, ok := m.getCachedSTS(authKey); ok && cached.creds.Valid() && now.Add(stsRefreshLeeway).Before(cached.expiresAt) {
+		cached, hasCached := m.getCachedSTS(authKey)
+		if hasCached && cached.creds.Valid() && now.Add(stsRefreshLeeway).Before(cached.expiresAt) {
 			return cached.creds, nil
 		}
 
@@ -128,10 +133,11 @@ func (m *Manager) resolveControlPlaneCreds(
 		sk := firstNonEmptyStr(req.Attributes["sts_sk"], stored.STSSK)
 		tok := firstNonEmptyStr(req.Attributes["sts_token"], stored.STSToken)
 		expRaw := firstNonEmptyStr(req.Attributes["sts_expires_at"], stored.STSExpiresAt)
+		diskExpiresAt, expErr := time.Parse(time.RFC3339, expRaw)
 
 		needsRefresh := ak == "" || sk == ""
 		if !needsRefresh && expRaw != "" {
-			if exp, err := time.Parse(time.RFC3339, expRaw); err != nil || !now.Add(stsRefreshLeeway).Before(exp) {
+			if expErr != nil || !now.Add(stsRefreshLeeway).Before(diskExpiresAt) {
 				needsRefresh = true
 			}
 		}
@@ -143,16 +149,25 @@ func (m *Manager) resolveControlPlaneCreds(
 			}, nil
 		}
 
-		refreshToken := firstNonEmptyStr(req.Attributes["refresh_token"], stored.RefreshToken)
-		if cached, ok := m.getCachedSTS(authKey); ok && cached.refreshToken != "" {
+		diskRefreshToken := firstNonEmptyStr(req.Attributes["refresh_token"], stored.RefreshToken)
+		refreshToken := diskRefreshToken
+		if hasCached && cached.refreshToken != "" && (expErr != nil || !diskExpiresAt.After(cached.expiresAt)) {
 			refreshToken = cached.refreshToken
 		}
 		clientID := firstNonEmptyStr(req.Attributes["client_id"], stored.ClientID, volc.OAuthClientID)
-		if refreshToken == "" {
-			return volc.Credentials{}, fmt.Errorf("Volcengine OAuth STS expired and no refresh_token is available; please log in again")
+		oauthExpired := stored.OAuthExpired || strings.EqualFold(strings.TrimSpace(req.Attributes["oauth_expired"]), "true")
+		if refreshToken == "" || (oauthExpired && diskRefreshToken == "") {
+			return volc.Credentials{}, fmt.Errorf("Volcengine OAuth session expired (inference via ark-... API key remains active); please re-login on the Volcengine Ark Plan settings page to restore quota queries, or switch to manual API key + read-only AK/SK")
 		}
 		refreshed, err := client.RefreshDeviceToken(ctx, clientID, refreshToken)
+		if err != nil && volc.IsOAuthTerminalError(err) && diskRefreshToken != "" && diskRefreshToken != refreshToken {
+			refreshed, err = client.RefreshDeviceToken(ctx, clientID, diskRefreshToken)
+		}
 		if err != nil {
+			if volc.IsOAuthTerminalError(err) {
+				m.deleteCachedSTS(authKey)
+				return volc.Credentials{}, fmt.Errorf("Volcengine OAuth session expired (inference via ark-... API key remains active); please re-login on the Volcengine Ark Plan settings page to restore quota queries, or switch to manual API key + read-only AK/SK")
+			}
 			return volc.Credentials{}, fmt.Errorf("refresh Volcengine OAuth STS for quota failed: %w", err)
 		}
 		creds := volc.Credentials{
@@ -308,6 +323,35 @@ func (m *Manager) putCachedSTS(key string, v cachedSTS) {
 		m.stsCache = make(map[string]cachedSTS)
 	}
 	m.stsCache[key] = v
+}
+
+func (m *Manager) deleteCachedSTS(key string) {
+	if key == "" {
+		return
+	}
+	m.stsCacheMu.Lock()
+	defer m.stsCacheMu.Unlock()
+	delete(m.stsCache, key)
+}
+
+// lockSTSRefresh serializes STS / refresh_token renewals per auth credential
+// across RefreshAuth and FetchQuota so rotated refresh_tokens cannot race.
+func (m *Manager) lockSTSRefresh(key string) func() {
+	if key == "" {
+		key = "_default"
+	}
+	m.stsLocksMu.Lock()
+	if m.stsLocks == nil {
+		m.stsLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := m.stsLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		m.stsLocks[key] = mu
+	}
+	m.stsLocksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
 }
 
 func (m *Manager) getCachedPlan(key string) (cachedPlanInfo, bool) {
